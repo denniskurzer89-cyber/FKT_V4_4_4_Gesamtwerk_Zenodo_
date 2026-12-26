@@ -1,0 +1,8 @@
+{
+  "name": "FKG V17 - Fraktale Kausale Geometrie Audit Suite",
+  "description": "Forschungs- und Audit-Suite für die Fraktale Kausale Geometrie (FKG V19 Gesamtwerk 828 Werke / V18 497 Werke) mit 31 Ordnern, 2.496 Dateien, 11-facher Reallabor-Validierungsmatrix, El-Niño ORA Order 633 und Zenodo DOI 10.5281/zenodo.25027571.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

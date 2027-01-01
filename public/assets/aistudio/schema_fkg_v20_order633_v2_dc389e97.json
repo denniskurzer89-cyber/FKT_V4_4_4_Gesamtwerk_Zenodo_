@@ -1,0 +1,23 @@
+{
+  "title": "FKG V20 Order 633 Audit Webhook Payload (v2)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "plane",
+    "utc_timestamp",
+    "t_nenn",
+    "gate_status",
+    "sha256_checksum"
+  ],
+  "properties": {
+    "schema_version": { "const": "fkg-v20-order633-v2" },
+    "plane": { "type": "string", "enum": ["NUCLEAR_METROLOGY", "TELLURIC_RESONANCE"] },
+    "utc_timestamp": { "type": "string" },
+    "t_nenn": { "type": "string", "pattern": "^0000-00-[0-9]{3}, [0-9]{2}:[0-9]{2}:[0-9]{2} Uhr$" },
+    "gate_status": { "type": "string", "enum": ["PASS", "FAIL"] },
+    "m_sdr_rad": { "type": "number", "maximum": 1.127300 },
+    "causal_fidelity_percent": { "type": "number" },
+    "sha256_checksum": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+  },
+  "additionalProperties": false
+}

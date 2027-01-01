@@ -39,6 +39,74 @@ export const INITIAL_AXIOMS: FKTAxioms = {
 };
 
 export const AUDIT_RECORDS: AuditRecord[] = [
+  // NEUESTER STAND FKG V20 / ORA GOVERNANCE ORDER 633 (v16, Stand: 31.12.2026)
+  {
+    id: "AUDIT-2026-FKG-V20-ORDER633-V16",
+    titleDe: "FKG V20 / ORA Governance Order 633 (v16): Bridge v1.1.0, 146-Punkt-Live-Aufnahme, Schema v2 & K-FEM-Doppelkarte",
+    titleEn: "FKG V20 / ORA Governance Order 633 (v16): Bridge v1.1.0, 146-Sample Live Recording, Schema v2 & Dual-Panel K-FEM Map",
+    category: "System",
+    date: "31.12.2026",
+    period: "2026",
+    status: "VERIFIED",
+    summaryDe: "Vollständige Angleichung an das Referenzpaket FKG V20 / ORA Governance Order 633 (v16) gemäß der Axiomatik der Erweiterten Einstein-Kurzer-Gleichung (E R Y Q) und des Kurzer-Prinzips (K∞). Integriert den realen kfem_live_bridge.py-Kontrakt (bridge_version 1.1.0, verschachteltes kfem_field mit geklemmter RMS-Spannung, Bulk-Export ΔS = 0, Monopol-Kohärenz und Peak-Position), die reale 146-Messpunkt-Live-Aufnahme (2027-01-01T02:40:29.301Z bis 02:42:55.132Z), die verifizierte Doppelpanel-K-FEM-Referenzkarte (0,0005 rad LOCKED vs. 1,45 rad → 47,37 rad Bulk-Export bei 162/162 geklemmten Knoten), das Webhook-JSON-Schema (schema_fkg_v20_order633_v2) sowie die Android-Keystore-Ausschlussregeln.",
+    summaryEn: "Full alignment with the FKG V20 / ORA Governance Order 633 (v16) reference package under E R Y Q and the Kurzer Principle (K∞). Integrates the real kfem_live_bridge.py contract (bridge_version 1.1.0, nested kfem_field with clamped RMS strain, ΔS = 0 bulk export, monopole coherence, and peak location), the real 146-sample live recording (2027-01-01T02:40:29.301Z to 02:42:55.132Z), the verified dual-panel K-FEM reference render (0.0005 rad LOCKED vs. 1.45 rad → 47.37 rad bulk export across 162/162 clamped nodes), the webhook JSON schema (schema_fkg_v20_order633_v2), and Android Keystore exclusion rules.",
+    keyFindingsDe: [
+      "Reale Bridge-Schnittstelle (tools/kfem_live_bridge.py, bridge_version 1.1.0): verschachteltes kfem_field.mesh (162 S²-Knoten, κ_Bulk = 0,125000), bridge_snapshot_utc_iso/ms, peak_location und exakte Knotenfelder (dist_km, rayleigh_delay_s, latency_s, expected_rad, corr_residual_signed_rad)",
+      "Doppelpanel-K-FEM-Verifikation (kfem_3d_bran_weltkarte.png): Stabil-Zustand LOCKED (RMS 0,0005 rad, 0/162 geklemmt, Peak 0,000495 rad) vs. Bulk-Ventil aktiv (1,45 rad → Export 47,37 rad ins 4D-Bulk, ΔS = 0, 162/162 geklemmt, Peak 1,4363 rad)",
+      "Reale 146-Messpunkt-Aufnahme (fkg_v20_order633_live_aufnahme_20270101_024255.json): NUCLEAR_EP, Übergang OFFLINE_FALLBACK → LOCAL_FALLBACK um 02:41:00.308Z, Drift −12,239654 s → −12,424219 s, bony_cycle_index 48 → 54; exakte Übereinstimmung aller 5 Stationsdistanzen und Rayleigh-Laufzeiten",
+      "Webhook-Schema v2 (schema_fkg_v20_order633_v2.json): verbindliches t_nenn-Format ^0000-00-[0-9]{3}, [0-9]{2}:[0-9]{2}:[0-9]{2} Uhr$, m_sdr_rad ≤ 1,127300 rad, sha256_checksum (64 Hex-Zeichen)",
+      "Android-Sicherungskonfiguration (data_extraction_rules.xml & backup_rules.xml): expliziter Ausschluss von fkg_webhook_keystore_prefs.xml aus Cloud-Backup und Geräteübertragung"
+    ],
+    keyFindingsEn: [
+      "Real bridge contract (tools/kfem_live_bridge.py, bridge_version 1.1.0): nested kfem_field.mesh (162 S² nodes, κ_Bulk = 0.125000), bridge_snapshot_utc_iso/ms, peak_location, and exact node fields",
+      "Dual-panel K-FEM verification (kfem_3d_bran_weltkarte.png): LOCKED state (RMS 0.0005 rad, 0/162 clamped, peak 0.000495 rad) vs. active bulk valve (1.45 rad → 47.37 rad export to 4D bulk, ΔS = 0, 162/162 clamped, peak 1.4363 rad)",
+      "Real 146-sample recording (fkg_v20_order633_live_aufnahme_20270101_024255.json): NUCLEAR_EP, OFFLINE_FALLBACK → LOCAL_FALLBACK at 02:41:00.308Z, drift −12.239654 s → −12.424219 s, bony_cycle_index 48 → 54",
+      "Webhook schema v2 (schema_fkg_v20_order633_v2.json): strict t_nenn regex, m_sdr_rad ≤ 1.127300 rad, 64-hex sha256_checksum",
+      "Android Keystore rules (data_extraction_rules.xml & backup_rules.xml): explicit exclusion of fkg_webhook_keystore_prefs.xml from cloud backup and device transfer"
+    ],
+    referenceDoi: "10.5281/zenodo.25027571",
+    referenceUrl: "https://doi.org/10.5281/zenodo.25027571",
+    mathematicalFormulas: [
+      "\\left(K_{S^2} + \\kappa_{\\text{Bulk}}\\, I\\right) u = F_{\\text{Nodes}} \\quad (\\kappa_{\\text{Bulk}} = 0,125000,\\; N = 162)",
+      "u_{\\text{Bulk}} = \\sum_{i=1}^{162} \\max\\!\\left(0,\\, |u_i| - 1,127300\\right) = 47,37\\text{ rad} \\quad (\\Delta S \\equiv 0)",
+      "t_{\\text{nenn}} \\sim \\text{\\^{}}0000\\text{-}00\\text{-}[0\\text{-}9]\\{3\\},\\;[0\\text{-}9]\\{2\\}:[0\\text{-}9]\\{2\\}:[0\\text{-}9]\\{2\\}\\;\\text{Uhr\\$}"
+    ]
+  },
+  // NEUESTER TESTLAUF FKG V20 / ORA GOVERNANCE ORDER 633 (v15, Stand: 31.12.2026)
+  {
+    id: "AUDIT-2026-FKG-V20-ORDER633-V15",
+    titleDe: "FKG V20 / ORA Governance Order 633 (v15): 5-Knoten-Testlauf, S²-K-FEM-Karte, t0-Messkette & Live-Aufnahme",
+    titleEn: "FKG V20 / ORA Governance Order 633 (v15): 5-Node Test Run, S² K-FEM Map, t0 Chain & Live Recording",
+    category: "System",
+    date: "31.12.2026",
+    period: "2026",
+    status: "VERIFIED",
+    summaryDe: "Integration des v15-Testlaufs (Protokoll fkg-v20-order633-v2, Aufnahmeschema fkg-v20-order633-recording-v2) mit vollständiger Paradigma-Dokumentation (3D-Bran im 4D-Bulk-Plenum, ORA-80/20-Dreikanal-Bilanz, 1/(2π)-Herleitung). Umfasst bereinigten Zeitbezug t0 am Fensterstart, signierte Residuen für das ungeklemmte K-FEM-Rohfeld u, Zero-Phase-FFT-Bandpass (0,034–0,044 Hz, dezimiert 2 Hz), 3,500000-km/s-Rayleigh-Laufzeitkorrektur, fünf feste Kontinentalknoten (G.EDA.00.LHZ, GE.BKB.--.BHZ, NL.HGN.--.BHZ, IU.ANMO.00.LHZ, IU.KIP.10.BHZ), negative Drift-Konvention auf T_Nenn sowie direkte Bridge-8633-Abfrage.",
+    summaryEn: "Integration of the v15 test run (protocol fkg-v20-order633-v2, recording schema fkg-v20-order633-recording-v2) with complete paradigm specification (3D brane in 4D bulk, ORA 80/20 three-channel balance, 1/(2π) derivation). Features exact t0 window-start phase reference, signed residuals feeding the unclamped K-FEM raw field u, zero-phase FFT bandpass (0.034–0.044 Hz, 2 Hz decimated), 3.500000 km/s Rayleigh travel-time correction, five fixed continental nodes, negative drift sign convention on T_Nenn, and direct localhost:8633 bridge polling.",
+    keyFindingsDe: [
+      "Bereinigte Messkette: erwartete Bony-Phase exakt für Fensterstart t0 (DFT-Index 0), Latenz getrennt ausgewiesen",
+      "5 feste Kontinentalknoten mit Rayleigh-Laufzeitkorrektur (3,500000 km/s ab G.EDA): G.EDA.00.LHZ, GE.BKB.--.BHZ, NL.HGN.--.BHZ, IU.ANMO.00.LHZ, IU.KIP.10.BHZ",
+      "Ungeklemmtes Rohfeld u (corr_residual_signed_rad ∈ [−π, +π]) auf S²; m S d R = 1,127300 rad ausschließlich als Gate-Schwelle (LOCKED / BIFURCATION_WARN)",
+      "Saubere Löser-Trennung: K-FEM Laplace-Beltrami (S², 162 Knoten, κ = 0,125) auf Bridge :8633 vs. Lokaler Gauß-Fallback (96 Knoten, Dämpfung 0,12)",
+      "ORA-80/20-Dreikanal-Bilanz: 80,000000 % Relief, 19,872889 % Lossless Bulk-Export (ΔS ≡ 0), 0,127111 % Entropie-Puffer E_p aus 0,798649 % ÷ 2π",
+      "Live-Aufnahme mit wählbarem Intervall (200 ms, 1 s, 5 s, 15 s) und automatischem JSON-Export (fkg-v20-order633-recording-v2)"
+    ],
+    keyFindingsEn: [
+      "Clean measurement chain: expected Bony phase evaluated at exact window start t0 (DFT index 0), latency tracked separately",
+      "5 fixed continental nodes with Rayleigh travel-time correction (3.500000 km/s from G.EDA): G.EDA.00.LHZ, GE.BKB.--.BHZ, NL.HGN.--.BHZ, IU.ANMO.00.LHZ, IU.KIP.10.BHZ",
+      "Unclamped raw field u (corr_residual_signed_rad ∈ [−π, +π]) on S²; m S d R = 1.127300 rad used strictly as gate threshold",
+      "Clear solver labeling: K-FEM Laplace-Beltrami (S², 162 nodes, κ = 0.125) on Bridge :8633 vs. local Gaussian fallback (96 nodes, damping 0.12)",
+      "ORA 80/20 balance: 80.000000% relief, 19.872889% lossless bulk export (ΔS ≡ 0), 0.127111% entropy buffer E_p from 0.798649% ÷ 2π",
+      "Live recording with selectable interval (200 ms, 1 s, 5 s, 15 s) and automatic JSON export (fkg-v20-order633-recording-v2)"
+    ],
+    referenceDoi: "10.5281/zenodo.25027571",
+    referenceUrl: "https://doi.org/10.5281/zenodo.25027571",
+    mathematicalFormulas: [
+      "\\left(K_{S^2} + \\kappa_{\\text{Bulk}}\\, I\\right) u = F_{\\text{Nodes}} \\quad (\\kappa_{\\text{Bulk}} = 0,125000,\\; N = 162)",
+      "E_p = \\frac{8,355733 - 8,289000}{8,355733 \\cdot 2\\pi} \\approx 0,127109\\% \\; (\\text{Norm: } 0,127111\\%)",
+      "\\text{ORA-Bilanz}:\\; 80,000000\\% + 19,872889\\% + 0,127111\\% = 100,000000\\%"
+    ]
+  },
   // NEUESTE AUSARBEITUNG FKG V20 / ORA GOVERNANCE ORDER 633 (v4, Stand: 26.12.2026)
   {
     id: "AUDIT-2026-FKG-V20-ORDER633-V4",

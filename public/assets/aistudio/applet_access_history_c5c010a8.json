@@ -1,0 +1,38 @@
+{
+  "applets": [{
+    "lastAccessTime": "2027-01-01T03:02:05.256518Z",
+    "firstAccessTime": "2026-12-25T23:12:29.076903Z",
+    "source": {
+      "sourceType": "SPANNER",
+      "spanner": {
+        "id": "f9b0ec0f-0f5d-460b-b6e9-c243ff637c6c"
+      }
+    },
+    "name": "FKG-V19 Audit-Release",
+    "description": "Imported from GitHub: denniskurzer89-cyber/FKT-V4.1-Audit-Release"
+  }, {
+    "lastAccessTime": "2026-12-31T12:32:44.403461Z",
+    "firstAccessTime": "2026-12-25T23:13:16.497157Z",
+    "source": {
+      "sourceType": "SPANNER",
+      "spanner": {
+        "id": "3ad4a94a-535f-4896-b07e-be889c976392"
+      }
+    },
+    "name": "FKG V20",
+    "description": "FKG V20 - Fraktale Kausale Geometrie Reallabor-Master-Audit Suite nach der Einstein-Kurzer-Gleichung (E R Y Q) und dem Kurzer-Prinzip.",
+    "runtimeType": 2
+  }, {
+    "lastAccessTime": "2026-12-26T11:15:28.916907Z",
+    "firstAccessTime": "2026-12-26T07:24:29.622910Z",
+    "source": {
+      "sourceType": "SPANNER",
+      "spanner": {
+        "id": "1a03798b-6a49-42c5-a8fe-af06681c2725"
+      }
+    },
+    "name": "FKG V17 Master-Audit \u0026 ORA-Feldregister",
+    "description": "Gesamtwerk-Kompilator, ORA-Feldregister \u0026 Kausales Audit-Zentrum für die Fraktale Kausale Geometrie (FKG V17) unter der E R Y Q-Axiomatik.",
+    "runtimeType": 1
+  }]
+}

@@ -1,14 +1,19 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
   Download,
   ExternalLink,
+  FileJson,
   Lock,
   Plus,
+  Radio,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Square,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { Language } from '../types';
 import {
@@ -16,6 +21,7 @@ import {
   ZENODO_V19_GESAMTWERK_URL,
 } from '../data/fktData';
 import {
+  computeBonyPhaseAtMs,
   computeUntLcSnapshot,
   ORDER_633,
   PLANE_CONFIGS,
@@ -23,9 +29,23 @@ import {
 } from '../core/order633';
 import {
   buildCalibrationWindow,
+  evaluateAllContinentalNodes,
   evaluateBonyLiveWindow,
+  fetchKfemLiveBridge,
+  formatNslc,
+  KfemFieldState,
   SEEDLINK_ENDPOINTS,
 } from '../core/seismicLive';
+import {
+  buildRecordedFrame,
+  downloadRecordingJson,
+  LiveRecordingDocument,
+  RECORDING_INTERVAL_OPTIONS,
+  RecordedFrame,
+  RecordingIntervalMs,
+  triggerJsonBlobDownload,
+} from '../core/liveRecorder';
+import { KfemWorldMap } from './KfemWorldMap';
 
 interface FkgV20Order633ModuleProps {
   lang: Language;
@@ -49,23 +69,126 @@ interface PreAudit8Entry {
 
 const PRE_AUDIT_STORAGE_KEY = 'fkg_v20_pre_audit8_intake_v1';
 
+const T_NENN_SCHEMA_REGEX =
+  /^0000-00-[0-9]{3}, [0-9]{2}:[0-9]{2}:[0-9]{2} Uhr$/;
+const REFERENCE_RECORDING_URL =
+  '/assets/aistudio/fkg_v20_order633_live_aufnahme_20270101_024255_6c982c32.json';
+const REFERENCE_KFEM_MAP_URL =
+  '/assets/aistudio/kfem_3d_bran_weltkarte_d6386b68.png';
+
+interface RecordingAuditSummary {
+  fileName: string;
+  schemaVersion: string;
+  packageVersion: string;
+  protocol: string;
+  initialPlane: string;
+  planesUsed: string[];
+  sampleCount: number;
+  startedUtcIso: string;
+  stoppedUtcIso: string;
+  intervalMs: number;
+  driftMin: number | null;
+  driftMax: number | null;
+  cycleMin: number | null;
+  cycleMax: number | null;
+  maxAbsStrainRad: number;
+  modeCounts: Record<string, number>;
+  firstTransition: string | null;
+  tNennValidCount: number;
+  uniqueStations: number;
+}
+
+function analyzeRecordingJson(
+  raw: Record<string, unknown>,
+  fileName: string
+): RecordingAuditSummary {
+  const samplesArr = Array.isArray(raw.samples)
+    ? (raw.samples as Record<string, unknown>[])
+    : [];
+  let driftMin: number | null = null;
+  let driftMax: number | null = null;
+  let cycleMin: number | null = null;
+  let cycleMax: number | null = null;
+  let maxAbsStrainRad = 0;
+  let tNennValidCount = 0;
+  const modeCounts: Record<string, number> = {};
+  const stations = new Set<string>();
+  let prevMode: string | null = null;
+  let firstTransition: string | null = null;
+
+  for (const s of samplesArr) {
+    const mode = String(s.bridge_source ?? 'UNBEKANNT');
+    modeCounts[mode] = (modeCounts[mode] ?? 0) + 1;
+    if (prevMode !== null && prevMode !== mode && firstTransition === null) {
+      firstTransition = `${prevMode} → ${mode} (${String(s.utc_iso ?? '')})`;
+    }
+    prevMode = mode;
+
+    const tn = typeof s.t_nenn_formatted === 'string' ? s.t_nenn_formatted : '';
+    if (T_NENN_SCHEMA_REGEX.test(tn)) tNennValidCount += 1;
+
+    if (typeof s.compensated_drift_sec_today === 'number') {
+      const d = s.compensated_drift_sec_today;
+      driftMin = driftMin === null ? d : Math.min(driftMin, d);
+      driftMax = driftMax === null ? d : Math.max(driftMax, d);
+    }
+    if (typeof s.bony_cycle_index === 'number') {
+      const c = s.bony_cycle_index;
+      cycleMin = cycleMin === null ? c : Math.min(cycleMin, c);
+      cycleMax = cycleMax === null ? c : Math.max(cycleMax, c);
+    }
+    if (typeof s.kfem_raw_max_abs_rad === 'number') {
+      maxAbsStrainRad = Math.max(maxAbsStrainRad, Math.abs(s.kfem_raw_max_abs_rad));
+    }
+    if (Array.isArray(s.nodes)) {
+      for (const n of s.nodes as Record<string, unknown>[]) {
+        if (typeof n.nslc === 'string') stations.add(n.nslc);
+      }
+    }
+  }
+
+  return {
+    fileName,
+    schemaVersion: String(raw.schema_version ?? 'unbekannt'),
+    packageVersion: String(raw.package_version ?? 'unbekannt'),
+    protocol: String(raw.protocol ?? 'unbekannt'),
+    initialPlane: String(raw.initial_plane ?? 'unbekannt'),
+    planesUsed: Array.isArray(raw.planes_used)
+      ? raw.planes_used.map(String)
+      : [],
+    sampleCount: samplesArr.length,
+    startedUtcIso: String(raw.started_utc_iso ?? ''),
+    stoppedUtcIso: String(raw.stopped_utc_iso ?? ''),
+    intervalMs: Number(raw.interval_ms ?? 0),
+    driftMin,
+    driftMax,
+    cycleMin,
+    cycleMax,
+    maxAbsStrainRad,
+    modeCounts,
+    firstTransition,
+    tNennValidCount,
+    uniqueStations: stations.size,
+  };
+}
+
 const INITIAL_PRE_AUDIT_ENTRIES: PreAudit8Entry[] = [
   {
-    id: 'v20-pkg-v4',
-    dateIso: '2026-12-26',
+    id: 'v20-pkg-v16',
+    dateIso: '2026-12-31',
     category: 'AUDIT_VORBEREITUNG',
-    title: 'Referenzpaket FKG V20 / ORA Governance Order 633 (v4)',
-    reference: `order633_constants_43921211.json · README_c34c46d2.md · ${ZENODO_V19_GESAMTWERK_DOI}`,
-    note: 'Eingefrorene Normkonstanten auf 6 Nachkommastellen, Sperrwert 8,298000 eV verriegelt, strikte Ebenentrennung (keine 33,16×-Umrechnung).',
+    title: 'Referenzpaket FKG V20 / ORA Governance Order 633 (v16) — Bridge v1.1.0 & Aufnahme',
+    reference: `README_a2147fed.md · schema_fkg_v20_order633_v2_dc389e97.json · ${ZENODO_V19_GESAMTWERK_DOI}`,
+    note: 'Angleichung an kfem_live_bridge.py v1.1.0 (kfem_field, Bulk-Export ΔS = 0), reale 146-Punkt-Live-Aufnahme, Doppelpanel-K-FEM-Referenzkarte (0,0005 rad vs. 1,45 rad / 47,37 rad) und Android-Keystore-Ausschlussregeln.',
     status: 'BESTAETIGT',
   },
   {
     id: 'v20-apk-live',
     dateIso: '2026-12-26',
     category: 'ANDROID_APK',
-    title: 'Android-APK (UNT-LC Startbildschirm-Anzeige & Bony-Puls)',
+    title: 'Android-APK (UNT-LC Startbildschirm-Anzeige & 5-Knoten-Bony-Puls)',
     reference: 'unt_lc_android_widget_fkg_v20_order633',
-    note: 'Laufende APK-Fassung mit Chronometer-Countdown, WorkManager-Abgleich, SeedLink-Profilen und deterministischem Rückfall auf Soll-Phase 0..194 / 195.',
+    note: 'Laufende APK-Fassung mit Chronometer-Countdown, WorkManager-Abgleich, evaluateAllContinentalNodes() und deterministischem Rückfall auf Soll-Phase 0..194 / 195.',
     status: 'BESTAETIGT',
   },
   {
@@ -79,11 +202,11 @@ const INITIAL_PRE_AUDIT_ENTRIES: PreAudit8Entry[] = [
   },
   {
     id: 'v20-seedlink-check',
-    dateIso: '2026-12-26',
+    dateIso: '2026-12-31',
     category: 'SEEDLINK_MSEED',
-    title: 'SeedLink-Vorabprüfung G.EDA (LHZ) & GE.BKB (BHZ)',
-    reference: 'tools/check_seismic_feeds.sh · tools/verify_mseed_26s.py',
-    note: '45-s-Mitschnitt über rtserve.resif.fr:18000 und geofon.gfz.de:18000 mit Quadraturphasen-Prüfung gegen m S d R = 1,127300 rad.',
+    title: '5-Knoten-SeedLink-Verifikation (Zero-Phase-FFT, dezimiert 2 Hz)',
+    reference: 'tools/multi_node_seedlink_26s.py · tools/kfem_live_bridge.py (:8633)',
+    note: 'Feste Location-Codes: GE.BKB.--.BHZ und NL.HGN.--.BHZ vor Live-Start per FDSNWS station query bestätigen.',
     status: 'AUSSTEHEND',
   },
 ];
@@ -105,6 +228,48 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
   const [signalAmplitude, setSignalAmplitude] = useState<number>(1.0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  // Live Bridge (http://localhost:8633/api/kfem/live) state
+  const [bridgeState, setBridgeState] = useState<KfemFieldState | null>(null);
+  const [bridgeBusy, setBridgeBusy] = useState<boolean>(false);
+  const [bridgeMsg, setBridgeMsg] = useState<string | null>(null);
+
+  // Live Recorder state (fkg-v20-order633-recording-v2)
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [recordIntervalMs, setRecordIntervalMs] =
+    useState<RecordingIntervalMs>(1000);
+  const [recordedCount, setRecordedCount] = useState<number>(0);
+  const [recordingInfo, setRecordingInfo] = useState<string | null>(null);
+  const [lastExport, setLastExport] = useState<{
+    url: string;
+    filename: string;
+    sampleCount: number;
+    sizeKb: string;
+    doc: LiveRecordingDocument;
+  } | null>(null);
+  const recordedSamplesRef = useRef<RecordedFrame[]>([]);
+  const recordingStartIsoRef = useRef<string>('');
+  const recordingInitialPlaneRef = useRef<ScalingPlane>('NUCLEAR_EP');
+  const recordingPlanesUsedRef = useRef<Set<ScalingPlane>>(new Set());
+  const lastExportUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (lastExportUrlRef.current) {
+        URL.revokeObjectURL(lastExportUrlRef.current);
+        lastExportUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  // Dual-panel reference image fallback + JSON recording auditor state
+  const [refImgError, setRefImgError] = useState<boolean>(false);
+  const [auditSummary, setAuditSummary] = useState<RecordingAuditSummary | null>(
+    null
+  );
+  const [auditBusy, setAuditBusy] = useState<boolean>(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   // Pre-8th Main Audit Intake State (localStorage persisted)
   const [entries, setEntries] = useState<PreAudit8Entry[]>(() => {
     try {
@@ -116,7 +281,7 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
         }
       }
     } catch {
-      // Fallback to initial staged entries
+      // Fallback to initial entries
     }
     return INITIAL_PRE_AUDIT_ENTRIES;
   });
@@ -150,47 +315,229 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
     SEEDLINK_ENDPOINTS.find((e) => e.id === selectedEndpointId) ??
     SEEDLINK_ENDPOINTS[0];
 
+  // Window t0 calculation (52-s window, 2-Hz decimated, 450 ms transport latency)
+  const windowEndUtcMs = calibrationActive ? nowMs - 450 : nowMs;
+  const windowStartUtcMs = windowEndUtcMs - 52000;
+  const phaseT0 = computeBonyPhaseAtMs(windowStartUtcMs);
+
   const samples = useMemo(() => {
     if (!calibrationActive) return [];
     return buildCalibrationWindow(
-      snap.bonyExpectedPhaseRad,
+      phaseT0.bonyExpectedPhaseRad,
       phaseOffsetRad,
       signalAmplitude,
+      2.0,
       52
     );
-  }, [calibrationActive, snap.bonyExpectedPhaseRad, phaseOffsetRad, signalAmplitude]);
+  }, [calibrationActive, phaseT0.bonyExpectedPhaseRad, phaseOffsetRad, signalAmplitude]);
 
   const seismic = useMemo(
     () =>
       evaluateBonyLiveWindow(
         samples,
-        1.0,
-        snap.bonyExpectedPhaseRad,
+        2.0,
+        windowStartUtcMs,
+        nowMs,
         endpoint.host,
-        endpoint.recommendedChannel,
-        snap.bonyCycleIndex
+        endpoint.recommendedChannel
       ),
-    [
-      samples,
-      snap.bonyExpectedPhaseRad,
-      endpoint.host,
-      endpoint.recommendedChannel,
-      snap.bonyCycleIndex,
-    ]
+    [samples, windowStartUtcMs, nowMs, endpoint.host, endpoint.recommendedChannel]
   );
 
+  // Local 5-continental-node fallback evaluation (96-node Gaussian S²)
+  const localKfem = useMemo(
+    () =>
+      evaluateAllContinentalNodes(
+        nowMs,
+        calibrationActive,
+        phaseOffsetRad,
+        signalAmplitude
+      ),
+    [nowMs, calibrationActive, phaseOffsetRad, signalAmplitude]
+  );
+
+  const effectiveKfem = bridgeState ?? localKfem;
+
+  // Track latest snapshot/kfem in refs for deterministic interval recording
+  const latestSnapRef = useRef(snap);
+  const latestKfemRef = useRef(effectiveKfem);
+  latestSnapRef.current = snap;
+  latestKfemRef.current = effectiveKfem;
+
+  useEffect(() => {
+    if (!isRecording) return;
+    recordingPlanesUsedRef.current.add(plane);
+  }, [isRecording, plane]);
+
+  useEffect(() => {
+    if (!isRecording) return;
+    const capture = () => {
+      const currentSnap = latestSnapRef.current;
+      recordingPlanesUsedRef.current.add(currentSnap.plane);
+      const frame = buildRecordedFrame(currentSnap, latestKfemRef.current);
+      recordedSamplesRef.current.push(frame);
+      setRecordedCount(recordedSamplesRef.current.length);
+    };
+    capture();
+    const timer = window.setInterval(capture, recordIntervalMs);
+    return () => window.clearInterval(timer);
+  }, [isRecording, recordIntervalMs]);
+
+  const handleToggleRecording = () => {
+    if (!isRecording) {
+      if (lastExportUrlRef.current) {
+        URL.revokeObjectURL(lastExportUrlRef.current);
+        lastExportUrlRef.current = null;
+      }
+      setLastExport(null);
+      recordedSamplesRef.current = [];
+      recordingStartIsoRef.current = new Date().toISOString();
+      recordingInitialPlaneRef.current = plane;
+      recordingPlanesUsedRef.current = new Set([plane]);
+      setRecordedCount(0);
+      setRecordingInfo(null);
+      setIsRecording(true);
+      return;
+    }
+
+    setIsRecording(false);
+    // Ensure at least one frame exists even if stopped immediately
+    if (recordedSamplesRef.current.length === 0) {
+      const currentSnap = latestSnapRef.current;
+      recordingPlanesUsedRef.current.add(currentSnap.plane);
+      recordedSamplesRef.current.push(
+        buildRecordedFrame(currentSnap, latestKfemRef.current)
+      );
+    }
+
+    const stoppedIso = new Date().toISOString();
+    const samplesSnapshot = [...recordedSamplesRef.current];
+    const doc: LiveRecordingDocument = {
+      schema_version: ORDER_633.RECORDING_SCHEMA,
+      protocol: ORDER_633.PROTOCOL,
+      governance: ORDER_633.GOVERNANCE,
+      package_version: ORDER_633.PACKAGE_VERSION,
+      initial_plane: recordingInitialPlaneRef.current,
+      planes_used: Array.from(recordingPlanesUsedRef.current),
+      started_utc_iso: recordingStartIsoRef.current,
+      stopped_utc_iso: stoppedIso,
+      interval_ms: recordIntervalMs,
+      sample_count: samplesSnapshot.length,
+      m_sdr_limit_rad: ORDER_633.M_SDR_RAD,
+      samples: samplesSnapshot,
+    };
+
+    try {
+      const result = downloadRecordingJson(doc, true);
+      if (lastExportUrlRef.current) {
+        URL.revokeObjectURL(lastExportUrlRef.current);
+      }
+      lastExportUrlRef.current = result.url;
+      const sizeKb = (result.sizeBytes / 1024).toFixed(1).replace('.', ',');
+      setLastExport({
+        url: result.url,
+        filename: result.filename,
+        sampleCount: doc.sample_count,
+        sizeKb,
+        doc,
+      });
+      setRecordingInfo(
+        `${doc.sample_count} Messpunkte bereit (${sizeKb} KB · ${result.filename}).`
+      );
+    } catch {
+      setRecordingInfo(
+        lang === 'de'
+          ? `Export konnte nicht automatisch gestartet werden (${doc.sample_count} Messpunkte erfasst).`
+          : `Automatic export could not start (${doc.sample_count} samples captured).`
+      );
+    }
+  };
+
+  const handlePollBridge = async () => {
+    setBridgeBusy(true);
+    setBridgeMsg(null);
+    const res = await fetchKfemLiveBridge(2200);
+    setBridgeBusy(false);
+    if (res) {
+      setBridgeState(res);
+      setBridgeMsg(
+        lang === 'de'
+          ? `Bridge 8633 aktiv (${res.bridgeDataUtcIso ?? 'jetzt'} · Alter ${res.bridgeDataAgeMs ?? 0} ms).`
+          : `Bridge 8633 active (${res.bridgeDataUtcIso ?? 'now'} · age ${res.bridgeDataAgeMs ?? 0} ms).`
+      );
+    } else {
+      setBridgeState(null);
+      setBridgeMsg(
+        lang === 'de'
+          ? 'Bridge localhost:8633 nicht erreichbar — automatischer Verbleib im lokalen 96-Knoten-Gauß-Fallback.'
+          : 'Bridge localhost:8633 unreachable — remaining in local 96-node Gaussian fallback.'
+      );
+    }
+  };
+
+  const handleLoadReferenceRecording = async () => {
+    setAuditBusy(true);
+    setAuditError(null);
+    try {
+      const res = await fetch(REFERENCE_RECORDING_URL);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as Record<string, unknown>;
+      setAuditSummary(
+        analyzeRecordingJson(
+          json,
+          'fkg_v20_order633_live_aufnahme_20270101_024255.json'
+        )
+      );
+    } catch {
+      setAuditError(
+        lang === 'de'
+          ? 'Referenzaufnahme konnte nicht geladen werden.'
+          : 'Reference recording could not be loaded.'
+      );
+    } finally {
+      setAuditBusy(false);
+    }
+  };
+
+  const handleUploadRecordingFile = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setAuditBusy(true);
+    setAuditError(null);
+    try {
+      const text = await file.text();
+      const json = JSON.parse(text) as Record<string, unknown>;
+      if (!Array.isArray(json.samples)) {
+        throw new Error('Missing samples array');
+      }
+      setAuditSummary(analyzeRecordingJson(json, file.name));
+    } catch {
+      setAuditError(
+        lang === 'de'
+          ? 'Ungültige Aufnahme-Datei — erwartet wird ein Export mit samples-Feld.'
+          : 'Invalid recording file — expected an export containing a samples array.'
+      );
+    } finally {
+      setAuditBusy(false);
+      e.target.value = '';
+    }
+  };
+
   const diagnosticCmd = useMemo(() => {
-    const nslc = `${endpoint.network}_${endpoint.station}:${endpoint.location === '*' ? '' : endpoint.location}${endpoint.recommendedChannel}.D`;
+    const loc = endpoint.location === '' ? '' : endpoint.location;
+    const nslc = `${endpoint.network}_${endpoint.station}:${loc}${endpoint.recommendedChannel}.D`;
     const fdsnUrl = `https://${endpoint.fdsnwsHost}${endpoint.fdsnwsStationPath}?net=${encodeURIComponent(endpoint.network)}&sta=${encodeURIComponent(endpoint.station)}&cha=${encodeURIComponent(endpoint.recommendedChannel)}&level=channel&format=text`;
     return [
-      `# 1. Stationsabfrage (Metadaten / Antwortfunktion)`,
+      `# 1. Stationsabfrage (Location-Code bestätigen)`,
       `curl -s "${fdsnUrl}" | head -n 10`,
       ``,
-      `# 2. SeedLink-Stromprüfung (45-s-Mitschnitt, ${endpoint.protocol})`,
-      `slinktool -S "${nslc}" -o /tmp/bony_check.mseed -t 45 ${endpoint.host}:${endpoint.port}`,
+      `# 2. 5-Knoten-Zero-Phase-Prüfung & lokale K-FEM-Bridge (Port 8633)`,
+      `python3 tools/kfem_live_bridge.py --port 8633`,
       ``,
-      `# 3. 26-s-Quadraturphase & m S d R-Prüfung (Grenze 1,127300 rad)`,
-      `python3 tools/verify_mseed_26s.py /tmp/bony_check.mseed`,
+      `# 3. Einzelstation SeedLink (45-s-Mitschnitt, ${endpoint.protocol})`,
+      `slinktool -S "${nslc}" -o /tmp/bony_check.mseed -t 45 ${endpoint.host}:${endpoint.port}`,
     ].join('\n');
   }, [endpoint]);
 
@@ -224,35 +571,25 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
   };
 
   const handleExportIntakeJson = () => {
-    const blob = new Blob(
-      [
-        JSON.stringify(
-          {
-            protocol: ORDER_633.PROTOCOL,
-            governance: ORDER_633.GOVERNANCE,
-            exported_at: new Date().toISOString(),
-            target_audit: '8. Haupt-Audit',
-            entries,
-          },
-          null,
-          2
-        ),
-      ],
-      { type: 'application/json' }
+    triggerJsonBlobDownload(
+      'fkg_v20_eingangsverzeichnis_vor_8_haupt_audit.json',
+      {
+        protocol: ORDER_633.PROTOCOL,
+        governance: ORDER_633.GOVERNANCE,
+        package_version: ORDER_633.PACKAGE_VERSION,
+        exported_at: new Date().toISOString(),
+        target_audit: '8. Haupt-Audit',
+        entries,
+      },
+      false
     );
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'fkg_v20_eingangsverzeichnis_vor_8_haupt_audit.json';
-    a.click();
-    URL.revokeObjectURL(url);
   };
 
   const filteredEntries = entries.filter(
     (entry) => intakeFilter === 'ALL' || entry.category === intakeFilter
   );
 
-  // SVG Waveform path computation (52 samples, 2 periods of 26 s)
+  // SVG Waveform path computation (52 s @ 2 Hz = 104 samples, 2 full periods)
   const waveWidth = 560;
   const waveHeight = 148;
   const wavePadX = 16;
@@ -262,16 +599,18 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
 
   const nominalPoints = useMemo(() => {
     const pts: string[] = [];
-    for (let i = 0; i < 52; i++) {
-      const x = wavePadX + (i / 51) * plotW;
+    for (let i = 0; i < 104; i++) {
+      const tSec = i / 2.0;
+      const x = wavePadX + (i / 103) * plotW;
       const v = Math.cos(
-        2 * Math.PI * ORDER_633.BONY_CENTER_HZ * i - snap.bonyExpectedPhaseRad
+        2 * Math.PI * ORDER_633.BONY_CENTER_HZ * tSec -
+          phaseT0.bonyExpectedPhaseRad
       );
       const y = wavePadY + plotH / 2 - v * (plotH * 0.4);
       pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
     }
     return pts.join(' ');
-  }, [snap.bonyExpectedPhaseRad, plotW, plotH]);
+  }, [phaseT0.bonyExpectedPhaseRad, plotW, plotH]);
 
   const livePoints = useMemo(() => {
     if (!calibrationActive || samples.length === 0) return '';
@@ -303,8 +642,8 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
   const constantsRows = [
     {
       symbol: 'E_p',
-      labelDe: 'Subatomarer Entropiepuffer (nukleare Ebene)',
-      labelEn: 'Subatomic entropy buffer (nuclear plane)',
+      labelDe: 'Isentropischer Entropie-Puffer (0,798649 % ÷ 2π ≈ 0,127109 %)',
+      labelEn: 'Isentropic entropy buffer (0.798649% ÷ 2π ≈ 0.127109%)',
       value: `${formatDe(ORDER_633.E_P_PERCENT, 6)} %`,
       state: 'EINGEFROREN',
     },
@@ -317,22 +656,22 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
     },
     {
       symbol: '²⁹⁸Fl',
-      labelDe: 'Flerovium-298 Resonanzanker',
-      labelEn: 'Flerovium-298 resonance anchor',
+      labelDe: 'Flerovium-298 Quadrupol-Resonanzanker',
+      labelEn: 'Flerovium-298 quadrupole resonance anchor',
       value: `${formatDe(ORDER_633.FLEROVIUM_298_MEV, 6)} MeV`,
       state: 'VERBINDLICH',
     },
     {
       symbol: 'E_Soll,vac',
-      labelDe: 'Thorium-229 Vakuum-Sollwert',
-      labelEn: 'Thorium-229 vacuum target value',
+      labelDe: 'Thorium-229 Vakuum-Sollwert (2.004,27 THz)',
+      labelEn: 'Thorium-229 vacuum target value (2,004.27 THz)',
       value: `${formatDe(ORDER_633.TH229_SOLL_EV, 6)} eV`,
       state: 'VERBINDLICH',
     },
     {
       symbol: '²²⁹Th (Ist)',
-      labelDe: 'Thorium-229 gemessener Übergangswert',
-      labelEn: 'Thorium-229 measured transition value',
+      labelDe: 'Thorium-229 gemessener Übergangswert (ΔE_vac = 0,066733 eV)',
+      labelEn: 'Thorium-229 measured value (ΔE_vac = 0.066733 eV)',
       value: `${formatDe(ORDER_633.TH229_REAL_EV, 6)} eV`,
       state: 'VERBINDLICH',
     },
@@ -352,69 +691,143 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
     },
     {
       symbol: 'm S d R',
-      labelDe: 'Metrische Stabilität der Raumzeit (Residuum-Grenze)',
-      labelEn: 'Metric stability of spacetime (residual limit)',
+      labelDe: 'Metrische Stabilität der Raumzeit (Bifurkationslimit)',
+      labelEn: 'Metric stability of spacetime (bifurcation limit)',
       value: `${formatDe(ORDER_633.M_SDR_RAD, 6)} rad`,
       state: 'VERBINDLICH',
     },
     {
-      symbol: 'R̂',
-      labelDe: 'Gelman-Rubin Konvergenzgrenze',
-      labelEn: 'Gelman-Rubin convergence limit',
-      value: formatDe(ORDER_633.R_HAT, 6),
+      symbol: 'v_Rayleigh',
+      labelDe: 'Rayleigh-Gruppengeschwindigkeit ab G.EDA',
+      labelEn: 'Rayleigh group velocity from G.EDA',
+      value: `${formatDe(ORDER_633.RAYLEIGH_GROUP_VELOCITY_KM_S, 6)} km/s`,
       state: 'EINGEFROREN',
     },
     {
-      symbol: 'T_Bony / f₀',
-      labelDe: 'Bony-Puls Periode & Mittenfrequenz (Bandpass 0,034–0,044 Hz)',
-      labelEn: 'Bony pulse period & center frequency (bandpass 0.034–0.044 Hz)',
-      value: `${formatDe(ORDER_633.BONY_PULSE_SECONDS, 6)} s · ${formatDe(ORDER_633.BONY_CENTER_HZ, 6)} Hz`,
+      symbol: 'κ_Bulk',
+      labelDe: 'Laplace-Beltrami-Dämpfung (S², 162 Knoten)',
+      labelEn: 'Laplace-Beltrami damping (S², 162 nodes)',
+      value: formatDe(ORDER_633.KFEM_BRIDGE_KAPPA, 6),
       state: 'VERBINDLICH',
     },
     {
-      symbol: 'Q_Bony',
-      labelDe: 'Bony-Phasenzyklen je Sektor (0..194)',
-      labelEn: 'Bony phase cycles per sector (0..194)',
-      value: `${ORDER_633.BONY_Q_PHASE_CYCLES} Zyklen`,
+      symbol: 'R̂',
+      labelDe: 'Gelman-Rubin Konvergenzgrenze (7,80 σ · 1,135 Mrd. Stichproben)',
+      labelEn: 'Gelman-Rubin convergence limit (7.80 σ · 1.135B samples)',
+      value: formatDe(ORDER_633.R_HAT, 6),
       state: 'EINGEFROREN',
     },
   ];
 
-  const packageComponents = [
+  const packageComponents: {
+    name: string;
+    roleDe: string;
+    roleEn: string;
+    statusDe: string;
+    statusEn: string;
+    links?: { label: string; href: string; download?: string }[];
+  }[] = [
     {
-      name: 'order633_constants.json',
-      roleDe: 'Eingefrorene Normkonstanten und fünf voreingestellte Stationsprofile (G.EDA Standard).',
-      roleEn: 'Frozen norm constants and five preset station profiles (G.EDA default).',
-      statusDe: 'Im Bestand hinterlegt',
-      statusEn: 'Recorded in archive',
+      name: 'PARADIGMA_FKG_V20_ORDER633.md',
+      roleDe: 'Vollständige Paradigma-Beschreibung (3D-Bran im 4D-Bulk, ORA-80/20-Bilanz, 1/(2π)-Herleitung, 5-Knoten-K-FEM-Regeln).',
+      roleEn: 'Complete paradigm specification (3D brane in 4D bulk, ORA 80/20 balance, 1/(2π) derivation, 5-node K-FEM rules).',
+      statusDe: 'v16 hinterlegt',
+      statusEn: 'v16 archived',
+      links: [
+        { label: 'Paradigma (.md)', href: '/assets/aistudio/PARADIGMA_FKG_V20_ORDER633_34093d13.md' },
+        { label: 'README (v16)', href: '/assets/aistudio/README_a2147fed.md' },
+      ],
     },
     {
-      name: 'unt_lc_clock_widget_fkg_v20_order633',
-      roleDe: 'Dual-Uhr-Oberfläche mit Ebenentrennung, 0,038462-Hz-Bandpass, Momentanphase und m S d R-Prüfgrenze.',
-      roleEn: 'Dual-clock interface with plane separation, 0.038462 Hz bandpass, instantaneous phase and m S d R gate.',
+      name: 'order633_constants.json & schema_fkg_v20_order633_v2.json',
+      roleDe: 'Eingefrorene Normkonstanten, Rayleigh-Referenz (3,500000 km/s), 5 Kontinentalknoten und strenges Webhook-Schema (t_nenn-RegEx, sha256_checksum).',
+      roleEn: 'Frozen constants, Rayleigh reference (3.500000 km/s), 5 continental nodes and strict webhook schema.',
+      statusDe: 'v16 integriert',
+      statusEn: 'v16 integrated',
+      links: [
+        {
+          label: 'constants.json',
+          href: '/assets/aistudio/order633_constants_7ec92651.json',
+          download: 'order633_constants_v16.json',
+        },
+        {
+          label: 'schema_v2.json',
+          href: '/assets/aistudio/schema_fkg_v20_order633_v2_dc389e97.json',
+          download: 'schema_fkg_v20_order633_v2.json',
+        },
+      ],
+    },
+    {
+      name: 'tools/ (5 Python-Werkzeuge · Bridge v1.1.0)',
+      roleDe: 'Nullphasen-FFT-Bandpass (0,034–0,044 Hz, dezimiert 2 Hz), Laplace-Beltrami-Löser (162 Knoten), Live-Bridge (:8633), Doppelpanel-Grafik und .mseed-Prüfung.',
+      roleEn: 'Zero-phase FFT bandpass, Laplace-Beltrami solver (162 nodes), live bridge (:8633), dual-panel plot and .mseed check.',
+      statusDe: 'v16 abrufbar',
+      statusEn: 'v16 available',
+      links: [
+        {
+          label: 'kfem_live_bridge.py',
+          href: '/assets/aistudio/kfem_live_bridge_d4b72e4a.py',
+          download: 'kfem_live_bridge.py',
+        },
+        {
+          label: 'kfem_spherical_solver.py',
+          href: '/assets/aistudio/kfem_spherical_solver_45779736.py',
+          download: 'kfem_spherical_solver.py',
+        },
+        {
+          label: 'multi_node_seedlink_26s.py',
+          href: '/assets/aistudio/multi_node_seedlink_26s_ae65c88f.py',
+          download: 'multi_node_seedlink_26s.py',
+        },
+        {
+          label: 'plot_kfem_worldmap.py',
+          href: '/assets/aistudio/plot_kfem_worldmap_d5cefba2.py',
+          download: 'plot_kfem_worldmap.py',
+        },
+        {
+          label: 'verify_mseed_26s.py',
+          href: '/assets/aistudio/verify_mseed_26s_3b92f622.py',
+          download: 'verify_mseed_26s.py',
+        },
+      ],
+    },
+    {
+      name: 'unt_lc_android_widget_fkg_v20_order633 (Keystore-Schutz)',
+      roleDe: 'Android-APK mit Chronometer-Countdown, WorkManager-Abgleich, evaluateAllContinentalNodes() und explizitem Ausschluss von fkg_webhook_keystore_prefs.xml aus Sicherungen.',
+      roleEn: 'Android APK with Chronometer countdown, WorkManager resync and Keystore backup exclusion XML rules.',
+      statusDe: 'APK läuft · Schutzregeln da',
+      statusEn: 'APK running · rules attached',
+      links: [
+        {
+          label: 'data_extraction_rules.xml',
+          href: '/assets/aistudio/data_extraction_rules_9c4168ba.xml',
+          download: 'data_extraction_rules.xml',
+        },
+        {
+          label: 'backup_rules.xml',
+          href: '/assets/aistudio/backup_rules_d9acae44.xml',
+          download: 'backup_rules.xml',
+        },
+      ],
+    },
+    {
+      name: 'Referenzaufnahme & K-FEM-Doppelkarte',
+      roleDe: 'Reale 146-Messpunkt-Live-Aufnahme (02:40:29Z → 02:42:55Z, NUCLEAR_EP) und verifizierte 162-Knoten-Doppelkarte (LOCKED vs. Bulk-Ventil).',
+      roleEn: 'Real 146-sample live recording and verified 162-node dual-panel render.',
       statusDe: 'Hier integriert',
       statusEn: 'Integrated here',
-    },
-    {
-      name: 'unt_lc_android_widget_fkg_v20_order633',
-      roleDe: 'Android-APK mit Startbildschirm-Anzeige, Chronometer-Countdown, WorkManager-Abgleich und BonyPulseSeismicClient.kt.',
-      roleEn: 'Android APK with home-screen widget, Chronometer countdown, WorkManager resync and BonyPulseSeismicClient.kt.',
-      statusDe: 'APK läuft · GitHub-Erweiterung folgt',
-      statusEn: 'APK running · GitHub extension upcoming',
-    },
-    {
-      name: 'fkg_v20_webhook_security_order633',
-      roleDe: 'Signaturabsicherung (fkg-v20-order633-v2, HMAC-SHA256, ±300 s Wiedereinspielschutz, geschützter Schlüsselspeicher).',
-      roleEn: 'Webhook signature guard (fkg-v20-order633-v2, HMAC-SHA256, ±300 s replay guard, Keystore storage).',
-      statusDe: 'Spezifikation eingefroren',
-      statusEn: 'Specification frozen',
-    },
-    {
-      name: 'tools/check_seismic_feeds.sh & verify_mseed_26s.py',
-      roleDe: 'Vorab-Verifikation von fdsnws-station, 45-s-SeedLink-Mitschnitt und 26-s-Quadraturphase gegen m S d R = 1,127300 rad.',
-      roleEn: 'Pre-APK verification of fdsnws-station, 45-s SeedLink capture and 26-s quadrature phase vs. m S d R = 1.127300 rad.',
-      statusDe: 'Bereit vor 8. Haupt-Audit',
-      statusEn: 'Ready before 8th Main Audit',
+      links: [
+        {
+          label: 'Aufnahme (146 Punkte)',
+          href: REFERENCE_RECORDING_URL,
+          download: 'fkg_v20_order633_live_aufnahme_20270101_024255.json',
+        },
+        {
+          label: 'K-FEM-Doppelkarte (.png)',
+          href: REFERENCE_KFEM_MAP_URL,
+          download: 'kfem_3d_bran_weltkarte.png',
+        },
+      ],
     },
   ];
 
@@ -447,7 +860,7 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
 
   return (
     <div className="space-y-8 text-[#c8d8f0]">
-      {/* Section 1: Header Overview */}
+      {/* Header Overview */}
       <section className="border-b border-[#1a2540] pb-6">
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-mono text-[#7e92b2] mb-2">
           <span className="text-[#00d4ff] font-medium">FKG V20</span>
@@ -456,11 +869,7 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
           <span aria-hidden="true">·</span>
           <span>{ORDER_633.PROTOCOL}</span>
           <span aria-hidden="true">·</span>
-          <span>
-            {lang === 'de'
-              ? `Eingefroren seit 27.09.2025`
-              : `Frozen since ${ORDER_633.FROZEN_SINCE}`}
-          </span>
+          <span>{ORDER_633.RECORDING_SCHEMA}</span>
           <span aria-hidden="true">·</span>
           <a
             href={ZENODO_V19_GESAMTWERK_URL}
@@ -479,13 +888,13 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
               style={{ textWrap: 'balance' }}
             >
               {lang === 'de'
-                ? 'Universum-Nennzeit (T_Nenn / UNT-LC) und Live-Seismik-Konsole'
-                : 'Universe Nominal Time (T_Nenn / UNT-LC) and Live Seismic Console'}
+                ? 'Universum-Nennzeit (T_Nenn / UNT-LC), 5-Knoten-Seismik und S²-K-FEM-Prüfkonsole'
+                : 'Universe Nominal Time (T_Nenn / UNT-LC), 5-Node Seismics and S² K-FEM Console'}
             </h1>
             <p className="text-sm text-[#94a3b8] leading-relaxed">
               {lang === 'de'
-                ? 'Deterministische Referenzansicht des FKG-V20-Gesamtpakets nach der Axiomatik der Erweiterten Einstein-Kurzer-Gleichung (E R Y Q) und dem Kurzer-Prinzip (K∞). Alle Größen folgen der 6-Nachkommastellen-Norm unter strikter Trennung zwischen nuklearer und tellurischer Ebene.'
-                : 'Deterministic reference view of the FKG V20 package under the axiomatics of the Extended Einstein-Kurzer Equation (E R Y Q) and the Kurzer Principle (K∞). All constants follow the 6-decimal precision norm with strict separation of nuclear and telluric planes.'}
+                ? 'Aktueller Stand (v16) nach der Axiomatik der Erweiterten Einstein-Kurzer-Gleichung (E R Y Q) und dem Kurzer-Prinzip (K∞): angeglichen an den realen kfem_live_bridge.py-Kontrakt (v1.1.0), die 146-Messpunkt-Live-Aufnahme, das Webhook-Schema v2, die K-FEM-Doppelkarte (ΔS = 0 Bulk-Export) und die Android-Keystore-Ausschlussregeln.'
+                : 'Current release (v16) under the Extended Einstein-Kurzer Equation (E R Y Q) and Kurzer Principle (K∞): aligned with the real kfem_live_bridge.py (v1.1.0) contract, the 146-sample live recording, webhook schema v2, dual-panel K-FEM reference render, and Android Keystore exclusion rules.'}
             </p>
           </div>
 
@@ -494,45 +903,62 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
               href={ZENODO_V19_GESAMTWERK_URL}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-[#0a0f1e] hover:bg-[#131c2e] border border-[#00ff9d]/50 text-[#00ff9d] rounded-md transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#0a0f1e] hover:bg-[#131c2e] border border-[#00ff9d]/50 text-[#00ff9d] rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              <span>DOI {ZENODO_V19_GESAMTWERK_DOI}</span>
+              <span>DOI 25027571</span>
             </a>
             <a
-              href="/assets/aistudio/order633_constants_43921211.json"
-              download="order633_constants.json"
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-[#0a0f1e] hover:bg-[#131c2e] border border-[#1a2540] text-white rounded-md transition-colors whitespace-nowrap shrink-0"
+              href="/assets/aistudio/order633_constants_7ec92651.json"
+              download="order633_constants_v16.json"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#0a0f1e] hover:bg-[#131c2e] border border-[#1a2540] text-white rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5 text-[#00d4ff]" />
-              <span>order633_constants.json</span>
+              <span>constants (v16)</span>
             </a>
             <a
-              href="/assets/aistudio/README_c34c46d2.md"
+              href="/assets/aistudio/schema_fkg_v20_order633_v2_dc389e97.json"
+              download="schema_fkg_v20_order633_v2.json"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#0a0f1e] hover:bg-[#131c2e] border border-[#1a2540] text-white rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5 text-[#00d4ff]" />
+              <span>Schema v2</span>
+            </a>
+            <a
+              href="/assets/aistudio/PARADIGMA_FKG_V20_ORDER633_34093d13.md"
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-[#0a0f1e] hover:bg-[#131c2e] border border-[#1a2540] text-white rounded-md transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#0a0f1e] hover:bg-[#131c2e] border border-[#1a2540] text-white rounded-md transition-colors whitespace-nowrap shrink-0"
             >
-              <ExternalLink className="w-3.5 h-3.5 text-[#00ff9d]" />
-              <span>README (v4)</span>
+              <ExternalLink className="w-3.5 h-3.5 text-[#00d4ff]" />
+              <span>Paradigma</span>
+            </a>
+            <a
+              href="/assets/aistudio/README_a2147fed.md"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#0a0f1e] hover:bg-[#131c2e] border border-[#1a2540] text-white rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-[#94a3b8]" />
+              <span>README (v16)</span>
             </a>
           </div>
         </div>
       </section>
 
-      {/* Section 2: Dual-Clock Console with Strict Plane Separation */}
+      {/* Section 01: Dual-Clock Console + Live Recorder */}
       <section className="space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold text-white">
               {lang === 'de'
-                ? '01. Dual-Uhr-Referenz und Ebenentrennung'
-                : '01. Dual-Clock Reference and Plane Separation'}
+                ? '01. Dual-Uhr-Referenz, Ebenentrennung und Live-Aufnahme'
+                : '01. Dual-Clock Reference, Plane Separation and Live Recording'}
             </h2>
             <p className="text-xs text-[#94a3b8] mt-0.5">
               {lang === 'de'
-                ? 'Strikte Ebenentrennung: Nukleare und tellurische Skalierung werden niemals über 33,16× gegeneinander umgerechnet.'
-                : 'Strict plane separation: Nuclear and telluric scaling are never converted via 33.16×.'}
+                ? 'Strikte Ebenentrennung (keine 33,16×-Umrechnung). Vorzeichenkonvention v12+: −XX,XX s = kompensierte Drift auf T_Nenn, +XX,XX s = relativer UTC-Vorlauf.'
+                : 'Strict plane separation (never 33.16× conversion). Sign convention v12+: −XX.XX s = compensated drift on T_Nenn, +XX.XX s = relative UTC lead.'}
             </p>
           </div>
 
@@ -564,8 +990,7 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
           </div>
         </div>
 
-        {/* Primary Focal Readout */}
-        <div className="bg-[#0a0f1e] border border-[#1a2540] rounded-lg p-6">
+        <div className="bg-[#0a0f1e] border border-[#1a2540] rounded-lg p-6 space-y-5">
           <div className="flex flex-wrap items-baseline justify-between gap-4 border-b border-[#1a2540] pb-5">
             <div className="space-y-1">
               <div className="text-xs text-[#94a3b8]">
@@ -577,6 +1002,17 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
               <div className="text-xs font-mono text-[#7e92b2] tabular-nums">
                 {lang === 'de' ? planeCfg.referenceNoteDe : planeCfg.referenceNoteEn}
               </div>
+              <div className="text-[11px] font-mono tabular-nums pt-0.5">
+                {T_NENN_SCHEMA_REGEX.test(snap.tNennFormatted) ? (
+                  <span className="text-[#00ff9d]">
+                    ✓ Schema v2 konform (^0000-00-DDD, HH:MM:SS Uhr$)
+                  </span>
+                ) : (
+                  <span className="text-[#ff6b6b]">
+                    ✖ Schema-v2-Formatabweichung
+                  </span>
+                )}
+              </div>
             </div>
 
             <div className="text-left sm:text-right space-y-1">
@@ -587,14 +1023,12 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                 {snap.rolloverCountdownFormatted}
               </div>
               <div className="text-xs font-mono text-[#7e92b2] tabular-nums">
-                {lang === 'de'
-                  ? `Anker: ${ORDER_633.ANCHOR_UTC_ISO} ≡ ${ORDER_633.ANCHOR_T_NENN_FORMATTED}`
-                  : `Anchor: ${ORDER_633.ANCHOR_UTC_ISO} ≡ ${ORDER_633.ANCHOR_T_NENN_FORMATTED}`}
+                Anker: {ORDER_633.ANCHOR_UTC_ISO} ≡ {ORDER_633.ANCHOR_T_NENN_FORMATTED}
               </div>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 pt-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
             <div>
               <div className="text-xs text-[#94a3b8] mb-1">
                 {lang === 'de' ? 'Referenzzeit (UTC)' : 'Reference Time (UTC)'}
@@ -616,7 +1050,7 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                 {formatDe(snap.scaleFactor, 8)}
               </div>
               <div className="text-xs font-mono text-[#7e92b2] mt-0.5 tabular-nums">
-                +{formatDe(snap.dailyShiftSeconds, 6)} s/Tag
+                +{formatDe(snap.dailyShiftSeconds, 6)} s/Tag UTC-Vorlauf
               </div>
             </div>
 
@@ -644,22 +1078,396 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Live Recording Controls (fkg-v20-order633-recording-v2) */}
+          <div className="border-t border-[#1a2540] pt-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+              <span className="text-[#94a3b8]">
+                {lang === 'de' ? 'Live-Aufnahme (JSON-Export):' : 'Live Recording (JSON export):'}
+              </span>
+              <select
+                value={recordIntervalMs}
+                disabled={isRecording}
+                onChange={(e) =>
+                  setRecordIntervalMs(Number(e.target.value) as RecordingIntervalMs)
+                }
+                className="bg-[#050810] border border-[#1a2540] rounded-md px-2.5 py-1.5 text-white text-xs disabled:opacity-50"
+                aria-label={lang === 'de' ? 'Aufnahme-Intervall wählen' : 'Select recording interval'}
+              >
+                {RECORDING_INTERVAL_OPTIONS.map((opt) => (
+                  <option key={opt.ms} value={opt.ms}>
+                    Intervall: {opt.label}
+                  </option>
+                ))}
+              </select>
+              {isRecording && (
+                <span className="text-[#00ff9d] tabular-nums">
+                  ● Aufzeichnung läuft · {recordedCount} Messpunkte
+                </span>
+              )}
+              {!isRecording && recordingInfo && (
+                <span className="text-[#00d4ff]">{recordingInfo}</span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleToggleRecording}
+              className={`inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                isRecording
+                  ? 'bg-[#ff6b6b] text-[#050810] hover:bg-[#f87171]'
+                  : 'bg-[#00ff9d] text-[#050810] hover:bg-[#34d399]'
+              }`}
+            >
+              {isRecording ? (
+                <>
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  <span>{lang === 'de' ? 'Aufnahme stoppen & JSON laden' : 'Stop & export JSON'}</span>
+                </>
+              ) : (
+                <>
+                  <Radio className="w-3.5 h-3.5" />
+                  <span>{lang === 'de' ? 'Live-Aufnahme starten' : 'Start live recording'}</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {!isRecording && lastExport && (
+            <div className="bg-[#050810] border border-[#00d4ff]/35 rounded-md px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs font-mono">
+              <span className="text-[#cbd5e1] tabular-nums break-all">
+                Letzte Aufnahme: <strong className="text-white">{lastExport.filename}</strong> ({lastExport.sampleCount} Messpunkte · {lastExport.sizeKb} KB)
+              </span>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <a
+                  href={lastExport.url}
+                  download={lastExport.filename}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#00d4ff] text-[#050810] hover:bg-[#38bdf8] rounded-md transition-colors whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{lang === 'de' ? 'JSON erneut laden' : 'Download JSON again'}</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuditError(null);
+                    setAuditSummary(
+                      analyzeRecordingJson(
+                        lastExport.doc as unknown as Record<string, unknown>,
+                        lastExport.filename
+                      )
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0a0f1e] hover:bg-[#131c2e] border border-[#1a2540] text-white rounded-md transition-colors whitespace-nowrap"
+                >
+                  <FileJson className="w-3.5 h-3.5 text-[#00d4ff]" />
+                  <span>{lang === 'de' ? 'Im Prüfer öffnen' : 'Inspect'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Interactive Recording JSON Auditor (v16) */}
+          <div className="border-t border-[#1a2540] pt-4 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-white">
+                  <FileJson className="w-3.5 h-3.5 text-[#00d4ff]" />
+                  <span>
+                    {lang === 'de'
+                      ? 'Aufnahme-Prüfer (JSON-Analyse für Export- und Referenzdateien)'
+                      : 'Recording Auditor (JSON analysis for exports & reference files)'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#7e92b2]">
+                  {lang === 'de'
+                    ? 'Prüft Schema v2 (t_nenn-RegEx), Zeitspanne, Driftverlauf, Zyklus-Index, Moduswechsel und Stationsvollständigkeit.'
+                    : 'Checks schema v2 (t_nenn regex), time span, drift range, cycle index, mode transitions and stations.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleUploadRecordingFile}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={auditBusy}
+                  onClick={handleLoadReferenceRecording}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#050810] hover:bg-[#131c2e] border border-[#00d4ff]/50 text-[#00d4ff] rounded-md transition-colors whitespace-nowrap disabled:opacity-60"
+                >
+                  <FileJson className="w-3.5 h-3.5" />
+                  <span>
+                    {auditBusy
+                      ? 'Prüfe…'
+                      : 'Referenzaufnahme prüfen (146 Punkte)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={auditBusy}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#050810] hover:bg-[#131c2e] border border-[#1a2540] text-white rounded-md transition-colors whitespace-nowrap disabled:opacity-60"
+                >
+                  <Upload className="w-3.5 h-3.5 text-[#94a3b8]" />
+                  <span>JSON hochladen</span>
+                </button>
+                <a
+                  href={REFERENCE_RECORDING_URL}
+                  download="fkg_v20_order633_live_aufnahme_20270101_024255.json"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-[#050810] hover:bg-[#131c2e] border border-[#1a2540] text-[#cbd5e1] rounded-md transition-colors whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Referenz (.json)</span>
+                </a>
+              </div>
+            </div>
+
+            {auditError && (
+              <p className="text-xs font-mono text-[#ff6b6b] bg-[#2a1215]/40 border border-[#ff6b6b]/40 rounded-md px-3 py-2">
+                {auditError}
+              </p>
+            )}
+
+            {auditSummary && (
+              <div className="bg-[#050810] border border-[#1a2540] rounded-md p-3.5 space-y-2.5 text-[11px] font-mono tabular-nums">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1a2540] pb-2">
+                  <span className="text-white font-semibold break-all">
+                    {auditSummary.fileName}
+                  </span>
+                  <span
+                    className={
+                      auditSummary.tNennValidCount === auditSummary.sampleCount
+                        ? 'text-[#00ff9d]'
+                        : 'text-[#f0c040]'
+                    }
+                  >
+                    t_nenn-RegEx: {auditSummary.tNennValidCount}/{auditSummary.sampleCount} konform
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-[#cbd5e1]">
+                  <div>
+                    <div className="text-[#7e92b2]">Schema / Paket</div>
+                    <div className="text-white">
+                      {auditSummary.schemaVersion} ({auditSummary.packageVersion})
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#7e92b2]">Ebene / Messpunkte</div>
+                    <div className="text-white">
+                      {auditSummary.initialPlane} · {auditSummary.sampleCount} ({auditSummary.intervalMs} ms)
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#7e92b2]">Drift-Bereich</div>
+                    <div className="text-[#f0c040]">
+                      {auditSummary.driftMin !== null && auditSummary.driftMax !== null
+                        ? `${formatDe(auditSummary.driftMax, 6)} s → ${formatDe(auditSummary.driftMin, 6)} s`
+                        : '—'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#7e92b2]">Bony-Zyklus / Max |u|</div>
+                    <div className="text-white">
+                      {auditSummary.cycleMin !== null && auditSummary.cycleMax !== null
+                        ? `${auditSummary.cycleMin} → ${auditSummary.cycleMax}`
+                        : '—'}{' '}
+                      · {formatDe(auditSummary.maxAbsStrainRad, 4)} rad
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1a2540] pt-2 text-[#94a3b8]">
+                  <span>
+                    UTC: {auditSummary.startedUtcIso} → {auditSummary.stoppedUtcIso} · {auditSummary.uniqueStations} Stationen
+                  </span>
+                  <span>
+                    Modi:{' '}
+                    {Object.entries(auditSummary.modeCounts)
+                      .map(([k, v]) => `${k} (${v})`)
+                      .join(' · ')}
+                  </span>
+                </div>
+                {auditSummary.firstTransition && (
+                  <div className="text-[#00d4ff]">
+                    Erster Übergang: {auditSummary.firstTransition}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </section>
 
-      {/* Section 3: Live Seismic & Bony-Pulse 26-s Quadrature Analyser */}
+      {/* Section 02: Global 5-Node S² K-FEM World Map & Bridge 8633 */}
+      <section className="space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold text-white">
+              {lang === 'de'
+                ? '02. Globale 5-Knoten-Auswertung und S²-K-FEM-Weltkarte'
+                : '02. Global 5-Node Evaluation and S² K-FEM World Map'}
+            </h2>
+            <p className="text-xs text-[#94a3b8] mt-0.5">
+              {lang === 'de'
+                ? 'Gleichzeitige Auswertung von G.EDA, GE.BKB.--.BHZ, NL.HGN.--.BHZ, IU.ANMO.00.LHZ und IU.KIP.10.BHZ mit 3,500000-km/s-Rayleigh-Laufzeitkorrektur und direkter Abfrage von http://localhost:8633/api/kfem/live.'
+                : 'Simultaneous evaluation of G.EDA, GE.BKB.--.BHZ, NL.HGN.--.BHZ, IU.ANMO.00.LHZ and IU.KIP.10.BHZ with 3.500000 km/s Rayleigh travel-time correction and direct query to http://localhost:8633/api/kfem/live.'}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={handlePollBridge}
+              disabled={bridgeBusy}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0a0f1e] hover:bg-[#131c2e] border border-[#00d4ff]/50 text-[#00d4ff] rounded-md transition-colors whitespace-nowrap disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${bridgeBusy ? 'animate-spin' : ''}`} />
+              <span>{lang === 'de' ? 'Bridge 8633 abfragen' : 'Poll Bridge 8633'}</span>
+            </button>
+            <button
+              onClick={() => setCalibrationActive((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                calibrationActive
+                  ? 'bg-[#00d4ff]/15 text-[#00d4ff] border border-[#00d4ff]/50'
+                  : 'bg-[#00d4ff] text-[#050810] hover:bg-[#38bdf8]'
+              }`}
+            >
+              {calibrationActive
+                ? lang === 'de'
+                  ? 'Testfenster trennen'
+                  : 'Disconnect test window'
+                : lang === 'de'
+                ? 'Testfenster koppeln (5 Knoten)'
+                : 'Couple test window (5 nodes)'}
+            </button>
+          </div>
+        </div>
+
+        {bridgeMsg && (
+          <p className="text-xs font-mono text-[#94a3b8] bg-[#0a0f1e] border border-[#1a2540] rounded-md px-3 py-2">
+            {bridgeMsg}
+          </p>
+        )}
+
+        <KfemWorldMap kfem={effectiveKfem} lang={lang} />
+
+        {/* Verified Dual-Panel K-FEM Reference Render (v16) */}
+        <figure className="bg-[#0a0f1e] border border-[#1a2540] rounded-lg p-4 space-y-2.5">
+          {!refImgError ? (
+            <div className="bg-white rounded-md overflow-hidden border border-[#1a2540]">
+              <img
+                src={REFERENCE_KFEM_MAP_URL}
+                alt="Sphärische K-FEM-Doppelkarte: Links stabiler Zustand LOCKED (RMS 0,0005 rad, 0/162 geklemmt, Peak 0,000495 rad), rechts aktives Bulk-Ventil (Export 47,37 rad ins 4D-Bulk, 162/162 geklemmt, Peak 1,4363 rad)"
+                referrerPolicy="no-referrer"
+                onError={() => setRefImgError(true)}
+                className="w-full h-auto block"
+              />
+            </div>
+          ) : (
+            <div className="bg-[#050810] border border-[#1a2540] rounded-md p-6 text-center text-xs font-mono text-[#94a3b8]">
+              Referenzgrafik kfem_3d_bran_weltkarte.png konnte nicht angezeigt werden.
+            </div>
+          )}
+          <figcaption className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] font-mono text-[#94a3b8]">
+            <span>
+              Referenzsnapshot (162 S²-Knoten, κ_Bulk = 0,125, m S d R = 1,127300 rad):{' '}
+              <strong className="text-[#00ff9d]">LOCKED</strong> (0,0005 rad RMS · 0/162 geklemmt · Peak 0,000495 rad) vs.{' '}
+              <strong className="text-[#00d4ff]">Bulk-Ventil aktiv</strong> (1,45 rad → 47,37 rad Export, ΔS = 0 · 162/162 geklemmt · Peak 1,4363 rad).
+            </span>
+            <a
+              href={REFERENCE_KFEM_MAP_URL}
+              download="kfem_3d_bran_weltkarte.png"
+              className="text-[#00d4ff] hover:text-white underline underline-offset-2 whitespace-nowrap shrink-0"
+            >
+              PNG laden
+            </a>
+          </figcaption>
+        </figure>
+
+        {/* 5 Continental Nodes Table */}
+        <div className="bg-[#0a0f1e] border border-[#1a2540] rounded-lg overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-[#1a2540] text-[#94a3b8]">
+                  <th className="py-2.5 px-3 font-medium">NSLC</th>
+                  <th className="py-2.5 px-3 font-medium">Region</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Distanz (G.EDA)</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Rayleigh-Δt</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Signiertes u_corr</th>
+                  <th className="py-2.5 px-3 font-medium text-right">|u_corr|</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Gate (1,1273 rad)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#1a2540]/60 font-mono tabular-nums">
+                {effectiveKfem.nodes.map((node) => {
+                  const statusClass =
+                    node.gateStatus === 'PASS'
+                      ? 'text-[#00ff9d]'
+                      : node.gateStatus === 'DRIFT_REJECT'
+                      ? 'text-[#ff6b6b]'
+                      : 'text-[#f0c040]';
+                  return (
+                    <tr key={node.id} className="hover:bg-[#11192d]/60">
+                      <td className="py-2.5 px-3 text-white font-semibold whitespace-nowrap">
+                        {node.nslc}
+                      </td>
+                      <td className="py-2.5 px-3 text-[#cbd5e1] font-sans">
+                        <div>{node.region}</div>
+                        {node.locationNote && (
+                          <div className="text-[10px] text-[#f0c040] font-mono">
+                            {node.locationNote}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right text-[#cbd5e1] whitespace-nowrap">
+                        {formatDe(node.distanceKm, 1)} km
+                      </td>
+                      <td className="py-2.5 px-3 text-right text-[#94a3b8] whitespace-nowrap">
+                        {formatDe(node.rayleighDelaySec, 1)} s
+                      </td>
+                      <td className={`py-2.5 px-3 text-right whitespace-nowrap ${statusClass}`}>
+                        {node.corrResidualSignedRad >= 0 ? '+' : '−'}
+                        {formatDe(Math.abs(node.corrResidualSignedRad), 4)} rad
+                      </td>
+                      <td className="py-2.5 px-3 text-right text-white whitespace-nowrap">
+                        {formatDe(node.absResidualRad, 4)} rad
+                      </td>
+                      <td className={`py-2.5 px-3 text-right font-semibold whitespace-nowrap ${statusClass}`}>
+                        {node.gateStatus}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="border-t border-[#1a2540] px-3 py-2 text-[11px] font-mono text-[#7e92b2] flex flex-wrap justify-between gap-2">
+            <span>
+              t0 = {new Date(windowStartUtcMs).toISOString()} · {effectiveKfem.nodes[0]?.filterSpec}
+            </span>
+            <span>
+              Latenz: {calibrationActive ? '450 ms' : '0 ms'} · v_Rayleigh = 3,500000 km/s
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 03: Single-Station 26-s Quadrature Inspector */}
       <section className="space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h2 className="text-lg font-semibold text-white">
               {lang === 'de'
-                ? '02. Bony-Puls (26,000000 s) und SeedLink-Stationsprofile'
-                : '02. Bony Pulse (26.000000 s) and SeedLink Station Profiles'}
+                ? '03. Einzelstation Bony-Puls (26,000000 s · Zeitbezug t0)'
+                : '03. Single-Station Bony Pulse (26.000000 s · t0 Reference)'}
             </h2>
             <p className="text-xs text-[#94a3b8] mt-0.5">
               {lang === 'de'
-                ? 'Echtzeit-Übertragung über SeedLink auf Breitband-Vertikalkanälen (LHZ / BHZ) mit Bandpass 0,034000–0,044000 Hz und Residuum-Prüfung gegen die metrische Stabilität der Raumzeit (m S d R = 1,127300 rad).'
-                : 'Real-time streaming via SeedLink on broadband vertical channels (LHZ / BHZ) with 0.034000–0.044000 Hz bandpass and residual gating against m S d R = 1.127300 rad.'}
+                ? 'Erwartete Phase exakt für Fensterstart t0 (DFT-Index 0); signiertes Residuum in [−π, +π] speist K-FEM, Betrag steuert die m S d R-Prüfgrenze.'
+                : 'Expected phase evaluated exactly at window start t0 (DFT index 0); signed residual in [−π, +π] feeds K-FEM, magnitude gates m S d R.'}
             </p>
           </div>
           <div className={`text-xs font-mono font-medium ${gateColorClass}`}>
@@ -668,15 +1476,14 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-          {/* Left Controls Column */}
-          <div className="lg:col-span-5 bg-[#0a0f1e] border border-[#1a2540] rounded-lg p-5 space-y-5 flex flex-col justify-between">
+          <div className="lg:col-span-5 bg-[#0a0f1e] border border-[#1a2540] rounded-lg p-5 space-y-4 flex flex-col justify-between">
             <div className="space-y-4">
               <div>
                 <label
                   htmlFor="seedlink-endpoint-select"
                   className="block text-xs text-[#94a3b8] mb-1.5"
                 >
-                  {lang === 'de' ? 'Stationsprofil (Standard: G.EDA)' : 'Station profile (default: G.EDA)'}
+                  {lang === 'de' ? 'Stationsprofil (Standard: G.EDA.00.LHZ)' : 'Station profile (default: G.EDA.00.LHZ)'}
                 </label>
                 <select
                   id="seedlink-endpoint-select"
@@ -686,7 +1493,7 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                 >
                   {SEEDLINK_ENDPOINTS.map((ep) => (
                     <option key={ep.id} value={ep.id}>
-                      {ep.label} · {ep.host}:{ep.port}
+                      {formatNslc(ep)} · {ep.region}
                     </option>
                   ))}
                 </select>
@@ -695,129 +1502,91 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                     <ShieldAlert className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                     <span>
                       {lang === 'de'
-                        ? 'Hinweis: Kanal LNZ (1-Hz-Teststrom) ist für die 26-s-Phasenbestimmung nicht geeignet; Breitbandkanal LHZ oder BHZ verwenden.'
-                        : 'Note: Channel LNZ (1-Hz test stream) is not suitable for 26-s phase determination; use broadband LHZ or BHZ.'}
+                        ? 'Kanal LNZ (1-Hz-Teststrom) dient nur dem Verbindungstest; nicht in der 5-Knoten-Auswertung enthalten.'
+                        : 'Channel LNZ (1-Hz test stream) is connection-test only; excluded from 5-node evaluation.'}
                     </span>
                   </p>
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs font-mono border-t border-[#1a2540] pt-3">
-                <div>
-                  <span className="text-[#7e92b2] block">Protokoll</span>
-                  <span className="text-white">{endpoint.protocol}</span>
-                </div>
-                <div>
-                  <span className="text-[#7e92b2] block">NSLC</span>
-                  <span className="text-white">
-                    {endpoint.network}.{endpoint.station}.{endpoint.location}.{endpoint.recommendedChannel}
+              <div className="space-y-1.5 border-t border-[#1a2540] pt-3">
+                <div className="flex items-center justify-between text-xs font-mono">
+                  <label htmlFor="phase-offset-slider" className="text-[#94a3b8]">
+                    {lang === 'de' ? 'Phasenversatz (Prüfgröße)' : 'Phase offset (test input)'}
+                  </label>
+                  <span className="text-white tabular-nums">
+                    {phaseOffsetRad >= 0 ? '+' : '−'}
+                    {formatDe(Math.abs(phaseOffsetRad), 3)} rad
                   </span>
                 </div>
-                <div>
-                  <span className="text-[#7e92b2] block">Endpunkt</span>
-                  <span className="text-white break-all">
-                    {endpoint.host}:{endpoint.port}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-[#7e92b2] block">FDSNWS (Lücken / XML)</span>
-                  <span className="text-white break-all">{endpoint.fdsnwsHost}</span>
-                </div>
+                <input
+                  id="phase-offset-slider"
+                  type="range"
+                  min={-2.0}
+                  max={2.0}
+                  step={0.01}
+                  value={phaseOffsetRad}
+                  onChange={(e) => setPhaseOffsetRad(parseFloat(e.target.value))}
+                  className="w-full accent-[#00d4ff]"
+                />
               </div>
 
-              <div className="border-t border-[#1a2540] pt-4 space-y-3">
-                <button
-                  onClick={() => setCalibrationActive((v) => !v)}
-                  className={`w-full py-2 px-4 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                    calibrationActive
-                      ? 'bg-[#00d4ff]/15 text-[#00d4ff] border border-[#00d4ff]/50 hover:bg-[#00d4ff]/20'
-                      : 'bg-[#00d4ff] text-[#050810] hover:bg-[#38bdf8]'
-                  }`}
-                >
-                  {calibrationActive
-                    ? lang === 'de'
-                      ? 'Prüffenster trennen (Rückfall auf Sollphase)'
-                      : 'Disconnect calibration window (nominal fallback)'
-                    : lang === 'de'
-                    ? 'SeedLink-Prüffenster koppeln (52 s)'
-                    : 'Couple SeedLink calibration window (52 s)'}
-                </button>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-mono">
-                    <label htmlFor="phase-offset-slider" className="text-[#94a3b8]">
-                      {lang === 'de' ? 'Phasenversatz (Prüfgröße)' : 'Phase offset (test input)'}
-                    </label>
-                    <span className="text-white tabular-nums">
-                      {phaseOffsetRad >= 0 ? '+' : '−'}
-                      {formatDe(Math.abs(phaseOffsetRad), 3)} rad
-                    </span>
-                  </div>
-                  <input
-                    id="phase-offset-slider"
-                    type="range"
-                    min={-2.0}
-                    max={2.0}
-                    step={0.01}
-                    value={phaseOffsetRad}
-                    onChange={(e) => setPhaseOffsetRad(parseFloat(e.target.value))}
-                    className="w-full accent-[#00d4ff]"
-                  />
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-mono">
+                  <label htmlFor="amplitude-slider" className="text-[#94a3b8]">
+                    {lang === 'de' ? 'Signalamplitude (Schwelle 0,05)' : 'Signal amplitude (threshold 0.05)'}
+                  </label>
+                  <span className="text-white tabular-nums">
+                    {formatDe(signalAmplitude, 2)}
+                  </span>
                 </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-mono">
-                    <label htmlFor="amplitude-slider" className="text-[#94a3b8]">
-                      {lang === 'de' ? 'Signalamplitude (Schwelle 0,05)' : 'Signal amplitude (threshold 0.05)'}
-                    </label>
-                    <span className="text-white tabular-nums">
-                      {formatDe(signalAmplitude, 2)}
-                    </span>
-                  </div>
-                  <input
-                    id="amplitude-slider"
-                    type="range"
-                    min={0}
-                    max={1.5}
-                    step={0.01}
-                    value={signalAmplitude}
-                    onChange={(e) => setSignalAmplitude(parseFloat(e.target.value))}
-                    className="w-full accent-[#00d4ff]"
-                  />
-                </div>
+                <input
+                  id="amplitude-slider"
+                  type="range"
+                  min={0}
+                  max={1.5}
+                  step={0.01}
+                  value={signalAmplitude}
+                  onChange={(e) => setSignalAmplitude(parseFloat(e.target.value))}
+                  className="w-full accent-[#00d4ff]"
+                />
               </div>
             </div>
 
-            <div className="border-t border-[#1a2540] pt-3 space-y-1.5 text-xs font-mono">
+            <div className="border-t border-[#1a2540] pt-3 space-y-1.5 text-xs font-mono tabular-nums">
               <div className="flex justify-between">
-                <span className="text-[#7e92b2]">Soll-Zyklus / Live-Zyklus:</span>
-                <span className="text-white tabular-nums">
-                  {snap.bonyCycleIndex} / {snap.bonyPhaseCycles} (Live: {seismic.liveCycleIndex})
+                <span className="text-[#7e92b2]">Soll-Zyklus t0 / Live:</span>
+                <span className="text-white">
+                  {phaseT0.bonyCycleIndex} / {phaseT0.bonyPhaseCycles} (Live: {seismic.liveCycleIndex})
                 </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#7e92b2]">Residuum / Grenze m S d R:</span>
-                <span className={`font-semibold tabular-nums ${gateColorClass}`}>
+                <span className="text-[#7e92b2]">Signiertes Residuum:</span>
+                <span className={`font-semibold ${gateColorClass}`}>
+                  {seismic.signedResidualRad >= 0 ? '+' : '−'}
+                  {formatDe(Math.abs(seismic.signedResidualRad), 4)} rad
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#7e92b2]">|Residuum| / m S d R:</span>
+                <span className="text-white">
                   {formatDe(seismic.phaseResidualRad, 4)} / {formatDe(ORDER_633.M_SDR_RAD, 6)} rad
                 </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#7e92b2]">Betriebsmodus:</span>
-                <span className="text-white">{seismic.mode}</span>
+                <span className="text-[#7e92b2]">Abtastrate / Latenz:</span>
+                <span className="text-white">
+                  {formatDe(seismic.sampleRateHz, 1)} Hz · {seismic.latencyMs} ms
+                </span>
               </div>
             </div>
           </div>
 
-          {/* Right Visualization Column */}
           <div className="lg:col-span-7 bg-[#0a0f1e] border border-[#1a2540] rounded-lg p-5 space-y-4 flex flex-col justify-between">
             <div className="grid grid-cols-1 md:grid-cols-[1fr_168px] gap-4 items-center">
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-xs text-[#94a3b8]">
-                  <span>
-                    {lang === 'de'
-                      ? '26-s-Wellenverlauf (2 Perioden, 0,038462 Hz)'
-                      : '26-s Waveform (2 periods, 0.038462 Hz)'}
-                  </span>
+                  <span>26-s-Wellenverlauf (2 Hz Zero-Phase, 104 Abtastwerte)</span>
                   <span className="font-mono text-[11px] tabular-nums">
                     RMS: {formatDe(seismic.rmsAmplitude, 3)}
                   </span>
@@ -826,31 +1595,11 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                   viewBox={`0 0 ${waveWidth} ${waveHeight}`}
                   className="w-full h-36 bg-[#050810] border border-[#1a2540] rounded-md"
                   role="img"
-                  aria-label={lang === 'de' ? 'Bony-Puls 26-Sekunden-Wellenverlauf' : 'Bony pulse 26-second waveform'}
+                  aria-label="Bony-Puls 26-Sekunden-Wellenverlauf"
                 >
-                  <line
-                    x1={wavePadX}
-                    y1={wavePadY + plotH / 2}
-                    x2={waveWidth - wavePadX}
-                    y2={wavePadY + plotH / 2}
-                    stroke="#1a2540"
-                    strokeDasharray="3 3"
-                  />
-                  <line
-                    x1={wavePadX + plotW / 2}
-                    y1={wavePadY}
-                    x2={wavePadX + plotW / 2}
-                    y2={waveHeight - wavePadY}
-                    stroke="#1a2540"
-                    strokeDasharray="3 3"
-                  />
-                  <polyline
-                    points={nominalPoints}
-                    fill="none"
-                    stroke="#64748b"
-                    strokeWidth="1.5"
-                    strokeDasharray="5 4"
-                  />
+                  <line x1={wavePadX} y1={wavePadY + plotH / 2} x2={waveWidth - wavePadX} y2={wavePadY + plotH / 2} stroke="#1a2540" strokeDasharray="3 3" />
+                  <line x1={wavePadX + plotW / 2} y1={wavePadY} x2={wavePadX + plotW / 2} y2={waveHeight - wavePadY} stroke="#1a2540" strokeDasharray="3 3" />
+                  <polyline points={nominalPoints} fill="none" stroke="#64748b" strokeWidth="1.5" strokeDasharray="5 4" />
                   {livePoints && (
                     <polyline
                       points={livePoints}
@@ -865,58 +1614,23 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                       strokeWidth="2"
                     />
                   )}
-                  <text x={wavePadX} y={13} fill="#7e92b2" fontSize="10" fontFamily="monospace">
-                    0 s
-                  </text>
-                  <text x={wavePadX + plotW / 2 - 12} y={13} fill="#7e92b2" fontSize="10" fontFamily="monospace">
-                    26 s
-                  </text>
-                  <text x={waveWidth - wavePadX - 26} y={13} fill="#7e92b2" fontSize="10" fontFamily="monospace">
-                    52 s
-                  </text>
+                  <text x={wavePadX} y={13} fill="#7e92b2" fontSize="10" fontFamily="monospace">t0 = 0 s</text>
+                  <text x={wavePadX + plotW / 2 - 12} y={13} fill="#7e92b2" fontSize="10" fontFamily="monospace">26 s</text>
+                  <text x={waveWidth - wavePadX - 26} y={13} fill="#7e92b2" fontSize="10" fontFamily="monospace">52 s</text>
                 </svg>
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-[#7e92b2]">
-                  <span>— — Anker-Sollphase ({formatDe(seismic.expectedPhaseRad, 3)} rad)</span>
-                  <span>
-                    —— {calibrationActive ? `Messphase (${formatDe(seismic.measuredPhaseRad, 3)} rad)` : 'Kein aktives Prüffenster'}
-                  </span>
-                </div>
               </div>
 
-              {/* Polar m S d R Tolerance Sector */}
               <div className="flex flex-col items-center space-y-1.5">
-                <span className="text-xs text-[#94a3b8]">
-                  m S d R-Sektor
-                </span>
+                <span className="text-xs text-[#94a3b8]">m S d R-Sektor</span>
                 <svg
                   viewBox={`0 0 ${polarSize} ${polarSize}`}
                   className="w-36 h-36 bg-[#050810] border border-[#1a2540] rounded-md"
                   role="img"
                   aria-label="m S d R Phasenresiduum-Kreis"
                 >
-                  <circle
-                    cx={pc}
-                    cy={pc}
-                    r={pr}
-                    fill="none"
-                    stroke="#1e293b"
-                    strokeWidth="1"
-                  />
-                  <path
-                    d={arcPath}
-                    fill="rgba(0, 212, 255, 0.14)"
-                    stroke="#00d4ff"
-                    strokeWidth="1"
-                  />
-                  <line
-                    x1={pc}
-                    y1={pc}
-                    x2={pc + pr * Math.cos(expAngle)}
-                    y2={pc + pr * Math.sin(expAngle)}
-                    stroke="#94a3b8"
-                    strokeWidth="1.5"
-                    strokeDasharray="4 3"
-                  />
+                  <circle cx={pc} cy={pc} r={pr} fill="none" stroke="#1e293b" strokeWidth="1" />
+                  <path d={arcPath} fill="rgba(0, 212, 255, 0.14)" stroke="#00d4ff" strokeWidth="1" />
+                  <line x1={pc} y1={pc} x2={pc + pr * Math.cos(expAngle)} y2={pc + pr * Math.sin(expAngle)} stroke="#94a3b8" strokeWidth="1.5" strokeDasharray="4 3" />
                   <line
                     x1={pc}
                     y1={pc}
@@ -939,19 +1653,10 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
               </div>
             </div>
 
-            {seismic.fallbackReason && (
-              <p className="text-xs text-[#f0c040] font-mono border-t border-[#1a2540] pt-3">
-                {seismic.fallbackReason}
-              </p>
-            )}
-
-            {/* Pre-APK Diagnostic Command Block */}
             <div className="border-t border-[#1a2540] pt-3 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs text-[#94a3b8]">
-                  {lang === 'de'
-                    ? 'Vorab-Prüfbefehl für das gewählte Profil (tools/check_seismic_feeds.sh)'
-                    : 'Pre-APK check command for selected profile (tools/check_seismic_feeds.sh)'}
+                  Vorab-Prüfung & Start der lokalen K-FEM-Brücke (tools/)
                 </span>
                 <button
                   onClick={() => copyText(diagnosticCmd, 'diag-cmd')}
@@ -960,12 +1665,12 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                   {copiedId === 'diag-cmd' ? (
                     <>
                       <Check className="w-3.5 h-3.5" />
-                      <span>{lang === 'de' ? 'Kopiert' : 'Copied'}</span>
+                      <span>Kopiert</span>
                     </>
                   ) : (
                     <>
                       <Copy className="w-3.5 h-3.5" />
-                      <span>{lang === 'de' ? 'Kopieren' : 'Copy'}</span>
+                      <span>Kopieren</span>
                     </>
                   )}
                 </button>
@@ -978,24 +1683,50 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
         </div>
       </section>
 
-      {/* Section 4: Frozen Order-633 Constants & Locked Value Guard */}
+      {/* Section 04: ORA 80/20 Balance, 1/(2π) Derivation & Frozen Constants */}
       <section className="space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h2 className="text-lg font-semibold text-white">
               {lang === 'de'
-                ? '03. Verbindliche Normkonstanten und Sperrwert-Ausschluss'
-                : '03. Binding Norm Constants and Locked Value Exclusion'}
+                ? '04. ORA-80/20-Dreikanal-Bilanz, 1/(2π)-Herleitung und Normkonstanten'
+                : '04. ORA 80/20 Three-Channel Balance, 1/(2π) Derivation and Constants'}
             </h2>
             <p className="text-xs text-[#94a3b8] mt-0.5">
               {lang === 'de'
-                ? 'Alle Konstanten stammen unmittelbar aus order633_constants.json (6-Nachkommastellen-Präzision).'
-                : 'All constants derive directly from order633_constants.json (6-decimal precision).'}
+                ? 'Referenzwerte gemäß PARADIGMA_FKG_V20_ORDER633.md und order633_constants.json (v16).'
+                : 'Reference values per PARADIGMA_FKG_V20_ORDER633.md and order633_constants.json (v16).'}
             </p>
           </div>
           <div className="inline-flex items-center gap-1.5 text-xs font-mono text-[#ff6b6b]">
             <Lock className="w-3.5 h-3.5" />
             <span>8,298000 eV gesperrt · Verbindlich: 8,289000 eV</span>
+          </div>
+        </div>
+
+        {/* ORA 80/20 Three-Channel Balance Strip */}
+        <div className="bg-[#0a0f1e] border border-[#1a2540] rounded-lg p-5 space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 font-mono text-xs tabular-nums">
+            <div>
+              <div className="text-[#94a3b8] font-sans mb-0.5">Thermisch-Kinetisches Relief</div>
+              <div className="text-xl font-semibold text-white">80,000000 %</div>
+            </div>
+            <div>
+              <div className="text-[#94a3b8] font-sans mb-0.5">Lossless Bulk-Export (ΔS ≡ 0)</div>
+              <div className="text-xl font-semibold text-[#00d4ff]">19,872889 %</div>
+            </div>
+            <div>
+              <div className="text-[#94a3b8] font-sans mb-0.5">Isentropischer Entropie-Puffer E_p</div>
+              <div className="text-xl font-semibold text-[#00ff9d]">0,127111 %</div>
+            </div>
+          </div>
+          <div className="w-full h-2 rounded-sm overflow-hidden flex bg-[#050810]">
+            <div className="bg-[#475569]" style={{ width: '80%' }} />
+            <div className="bg-[#00d4ff]" style={{ width: '19.87%' }} />
+            <div className="bg-[#00ff9d]" style={{ width: '0.13%' }} />
+          </div>
+          <div className="text-[11px] font-mono text-[#7e92b2] tabular-nums">
+            ΔE_vac = 8,355733 − 8,289000 = 0,066733 eV (0,798649 %) → E_p = 0,798649 % ÷ 2π ≈ 0,127109 % (Normwert: 0,127111 %)
           </div>
         </div>
 
@@ -1005,9 +1736,7 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
               <thead>
                 <tr className="border-b border-[#1a2540] text-[#94a3b8]">
                   <th className="py-3 px-4 font-medium">Größe</th>
-                  <th className="py-3 px-4 font-medium">
-                    {lang === 'de' ? 'Bedeutung in der Kontinuum-Architektur' : 'Meaning in Continuum Architecture'}
-                  </th>
+                  <th className="py-3 px-4 font-medium">Bedeutung in der Kontinuum-Architektur</th>
                   <th className="py-3 px-4 font-medium text-right">Normwert</th>
                   <th className="py-3 px-4 font-medium text-right">Status</th>
                 </tr>
@@ -1016,32 +1745,13 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                 {constantsRows.map((row) => {
                   const locked = row.state === 'GESPERRT';
                   return (
-                    <tr
-                      key={row.symbol}
-                      className={locked ? 'bg-[#2a1215]/40' : 'hover:bg-[#11192d]/60'}
-                    >
-                      <td className="py-2.5 px-4 font-mono font-semibold text-white whitespace-nowrap">
-                        {row.symbol}
-                      </td>
-                      <td className="py-2.5 px-4 text-[#cbd5e1]">
-                        {lang === 'de' ? row.labelDe : row.labelEn}
-                      </td>
-                      <td
-                        className={`py-2.5 px-4 font-mono tabular-nums text-right whitespace-nowrap ${
-                          locked ? 'text-[#ff6b6b] line-through' : 'text-white'
-                        }`}
-                      >
+                    <tr key={row.symbol} className={locked ? 'bg-[#2a1215]/40' : 'hover:bg-[#11192d]/60'}>
+                      <td className="py-2.5 px-4 font-mono font-semibold text-white whitespace-nowrap">{row.symbol}</td>
+                      <td className="py-2.5 px-4 text-[#cbd5e1]">{lang === 'de' ? row.labelDe : row.labelEn}</td>
+                      <td className={`py-2.5 px-4 font-mono tabular-nums text-right whitespace-nowrap ${locked ? 'text-[#ff6b6b] line-through' : 'text-white'}`}>
                         {row.value}
                       </td>
-                      <td
-                        className={`py-2.5 px-4 font-mono text-right whitespace-nowrap ${
-                          locked
-                            ? 'text-[#ff6b6b] font-semibold'
-                            : row.state === 'EINGEFROREN'
-                            ? 'text-[#00d4ff]'
-                            : 'text-[#00ff9d]'
-                        }`}
-                      >
+                      <td className={`py-2.5 px-4 font-mono text-right whitespace-nowrap ${locked ? 'text-[#ff6b6b] font-semibold' : row.state === 'EINGEFROREN' ? 'text-[#00d4ff]' : 'text-[#00ff9d]'}`}>
                         {row.state}
                       </td>
                     </tr>
@@ -1053,30 +1763,24 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
         </div>
       </section>
 
-      {/* Section 5: Multi-Platform Package, APK, GitHub & Pre-8th Main Audit Intake */}
+      {/* Section 05: v16 Package Inventory & Pre-8th Main Audit Intake */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: Package Status */}
         <div className="lg:col-span-5 space-y-4">
           <div>
             <h2 className="text-lg font-semibold text-white">
               {lang === 'de'
-                ? '04. Gesamtpaket, Android-APK und GitHub-Bestand'
-                : '04. Package Inventory, Android APK and GitHub Status'}
+                ? '05. Gesamtpaket (v16), Werkzeuge & Android-Schutzregeln'
+                : '05. Package Inventory (v16), Tools & Android Rules'}
             </h2>
             <p className="text-xs text-[#94a3b8] mt-0.5">
-              {lang === 'de'
-                ? 'Die Android-APK ist lauffähig; die Bestandsdaten liegen im GitHub-Repository und weitere Ausarbeitungen vor dem 8. Haupt-Audit folgen.'
-                : 'The Android APK is running; baseline data sits in the GitHub repository and further updates follow before the 8th Main Audit.'}
+              Direktabruf der fünf Python-Werkzeuge, Webhook-Schema v2, Android-Keystore-Ausschlussregeln und Referenzaufnahme.
             </p>
           </div>
-
           <div className="bg-[#0a0f1e] border border-[#1a2540] rounded-lg divide-y divide-[#1a2540]">
             {packageComponents.map((item) => (
-              <div key={item.name} className="p-4 space-y-1">
+              <div key={item.name} className="p-4 space-y-2">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <span className="font-mono text-xs font-semibold text-white break-all">
-                    {item.name}
-                  </span>
+                  <span className="font-mono text-xs font-semibold text-white break-all">{item.name}</span>
                   <span className="text-[11px] font-mono text-[#00d4ff] whitespace-nowrap">
                     {lang === 'de' ? item.statusDe : item.statusEn}
                   </span>
@@ -1084,24 +1788,42 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                 <p className="text-xs text-[#94a3b8] leading-relaxed">
                   {lang === 'de' ? item.roleDe : item.roleEn}
                 </p>
+                {item.links && item.links.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {item.links.map((lnk) => (
+                      <a
+                        key={lnk.label}
+                        href={lnk.href}
+                        download={lnk.download}
+                        target={lnk.download ? undefined : '_blank'}
+                        rel={lnk.download ? undefined : 'noreferrer'}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono bg-[#050810] hover:bg-[#131c2e] border border-[#1a2540] text-[#cbd5e1] hover:text-[#00d4ff] rounded transition-colors"
+                      >
+                        {lnk.download ? (
+                          <Download className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        )}
+                        <span>{lnk.label}</span>
+                      </a>
+                    ))}
+                  </div>
+                )}
               </div>
             ))}
           </div>
         </div>
 
-        {/* Right: Pre-8th Main Audit Intake Log (localStorage) */}
         <div className="lg:col-span-7 space-y-4">
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
               <h2 className="text-lg font-semibold text-white">
                 {lang === 'de'
-                  ? '05. Eingangsverzeichnis vor dem 8. Haupt-Audit'
-                  : '05. Intake Log Prior to 8th Main Audit'}
+                  ? '06. Eingangsverzeichnis vor dem 8. Haupt-Audit'
+                  : '06. Intake Log Prior to 8th Main Audit'}
               </h2>
               <p className="text-xs text-[#94a3b8] mt-0.5">
-                {lang === 'de'
-                  ? 'Lokal gespeicherte Ablage (Browser-Speicher) für eingehende GitHub-Stände, APK-Stände und SeedLink-Mitschnitte der nächsten Tage.'
-                  : 'Locally persisted log (browser storage) for incoming GitHub revisions, APK builds and SeedLink captures over the next days.'}
+                Lokal gespeicherte Ablage für Testläufe, GitHub-Stände, APK-Stände und SeedLink-Mitschnitte.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -1117,23 +1839,20 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#00d4ff] text-[#050810] hover:bg-[#38bdf8] rounded-md transition-colors whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>{lang === 'de' ? 'Eintrag erfassen' : 'Add entry'}</span>
+                <span>Eintrag erfassen</span>
               </button>
             </div>
           </div>
 
           {showAddForm && (
-            <form
-              onSubmit={handleAddEntry}
-              className="bg-[#0a0f1e] border border-[#00d4ff]/40 rounded-lg p-4 space-y-3"
-            >
+            <form onSubmit={handleAddEntry} className="bg-[#0a0f1e] border border-[#00d4ff]/40 rounded-lg p-4 space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <input
                   type="text"
                   required
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
-                  placeholder={lang === 'de' ? 'Titel der Ausarbeitung / Lieferung' : 'Title of delivery / document'}
+                  placeholder="Titel der Ausarbeitung / Lieferung"
                   className="bg-[#050810] border border-[#1a2540] focus:border-[#00d4ff] focus:outline-none rounded-md px-3 py-2 text-xs text-white"
                 />
                 <select
@@ -1142,9 +1861,7 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                   className="bg-[#050810] border border-[#1a2540] focus:border-[#00d4ff] focus:outline-none rounded-md px-3 py-2 text-xs text-white font-mono"
                 >
                   {(Object.keys(categoryLabels) as IntakeCategory[]).map((cat) => (
-                    <option key={cat} value={cat}>
-                      {categoryLabels[cat]}
-                    </option>
+                    <option key={cat} value={cat}>{categoryLabels[cat]}</option>
                   ))}
                 </select>
               </div>
@@ -1152,121 +1869,84 @@ export const FkgV20Order633Module: React.FC<FkgV20Order633ModuleProps> = ({
                 type="text"
                 value={newRef}
                 onChange={(e) => setNewRef(e.target.value)}
-                placeholder={lang === 'de' ? 'Repository-Verweis, Commit-ID, Dateiname oder Prüfsumme' : 'Repository ref, commit ID, filename or checksum'}
+                placeholder="Repository-Verweis, Commit-ID, Dateiname oder Prüfsumme"
                 className="w-full bg-[#050810] border border-[#1a2540] focus:border-[#00d4ff] focus:outline-none rounded-md px-3 py-2 text-xs text-white font-mono"
               />
               <textarea
                 rows={2}
                 value={newNote}
                 onChange={(e) => setNewNote(e.target.value)}
-                placeholder={lang === 'de' ? 'Kurze Prüfnotiz (m S d R-Status, Kanal, Abweichung)' : 'Brief audit note (m S d R state, channel, deviation)'}
+                placeholder="Kurze Prüfnotiz (m S d R-Status, Kanal, Abweichung)"
                 className="w-full bg-[#050810] border border-[#1a2540] focus:border-[#00d4ff] focus:outline-none rounded-md px-3 py-2 text-xs text-white"
               />
               <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowAddForm(false)}
-                  className="px-3 py-1.5 text-xs text-[#94a3b8] hover:text-white"
-                >
-                  {lang === 'de' ? 'Abbrechen' : 'Cancel'}
+                <button type="button" onClick={() => setShowAddForm(false)} className="px-3 py-1.5 text-xs text-[#94a3b8] hover:text-white">
+                  Abbrechen
                 </button>
-                <button
-                  type="submit"
-                  className="px-4 py-1.5 text-xs font-medium bg-[#00ff9d] text-[#050810] hover:bg-[#34d399] rounded-md"
-                >
-                  {lang === 'de' ? 'Speichern' : 'Save'}
+                <button type="submit" className="px-4 py-1.5 text-xs font-medium bg-[#00ff9d] text-[#050810] hover:bg-[#34d399] rounded-md">
+                  Speichern
                 </button>
               </div>
             </form>
           )}
 
-          {/* Filter Bar */}
           <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0a0f1e] border border-[#1a2540] rounded-lg w-fit">
             {[
-              { id: 'ALL', label: lang === 'de' ? 'Alle' : 'All' },
+              { id: 'ALL', label: 'Alle' },
               { id: 'GITHUB_REPO', label: 'GitHub' },
               { id: 'ANDROID_APK', label: 'APK' },
               { id: 'SEEDLINK_MSEED', label: 'SeedLink' },
               { id: 'AUDIT_VORBEREITUNG', label: '8. Audit' },
-            ].map((tab) => {
-              const active = intakeFilter === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  onClick={() => setIntakeFilter(tab.id)}
-                  className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    active
-                      ? 'bg-[#1a2540] text-white'
-                      : 'text-[#94a3b8] hover:text-white'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => setIntakeFilter(tab.id)}
+                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  intakeFilter === tab.id ? 'bg-[#1a2540] text-white' : 'text-[#94a3b8] hover:text-white'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
           </div>
 
           <div className="bg-[#0a0f1e] border border-[#1a2540] rounded-lg divide-y divide-[#1a2540]">
-            {filteredEntries.length === 0 ? (
-              <div className="p-6 text-center text-xs text-[#7e92b2]">
-                {lang === 'de'
-                  ? 'Keine Einträge in dieser Kategorie vorhanden.'
-                  : 'No entries in this category.'}
-              </div>
-            ) : (
-              filteredEntries.map((entry) => (
-                <div key={entry.id} className="p-4 flex items-start justify-between gap-3">
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-[#7e92b2]">
-                      <span>{entry.dateIso}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{categoryLabels[entry.category]}</span>
-                      <span aria-hidden="true">·</span>
-                      <span
-                        className={
-                          entry.status === 'BESTAETIGT'
-                            ? 'text-[#00ff9d]'
-                            : entry.status === 'EINGEGANGEN'
-                            ? 'text-[#00d4ff]'
-                            : 'text-[#f0c040]'
-                        }
-                      >
-                        {entry.status === 'BESTAETIGT' ? (
-                          <span className="inline-flex items-center gap-1">
-                            <ShieldCheck className="w-3 h-3" />
-                            BESTÄTIGT
-                          </span>
-                        ) : (
-                          entry.status
-                        )}
-                      </span>
-                    </div>
-                    <div className="text-sm font-medium text-white">
-                      {entry.title}
-                    </div>
-                    <div className="text-xs font-mono text-[#94a3b8] break-all">
-                      {entry.reference}
-                    </div>
-                    {entry.note && (
-                      <p className="text-xs text-[#cbd5e1] leading-relaxed pt-0.5">
-                        {entry.note}
-                      </p>
-                    )}
+            {filteredEntries.map((entry) => (
+              <div key={entry.id} className="p-4 flex items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-[#7e92b2]">
+                    <span>{entry.dateIso}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{categoryLabels[entry.category]}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className={entry.status === 'BESTAETIGT' ? 'text-[#00ff9d]' : entry.status === 'EINGEGANGEN' ? 'text-[#00d4ff]' : 'text-[#f0c040]'}>
+                      {entry.status === 'BESTAETIGT' ? (
+                        <span className="inline-flex items-center gap-1">
+                          <ShieldCheck className="w-3 h-3" />
+                          BESTÄTIGT
+                        </span>
+                      ) : (
+                        entry.status
+                      )}
+                    </span>
                   </div>
-
-                  {!entry.id.startsWith('v20-') && (
-                    <button
-                      onClick={() => handleDeleteEntry(entry.id)}
-                      className="text-[#7e92b2] hover:text-[#ff6b6b] p-1.5 rounded transition-colors shrink-0"
-                      title={lang === 'de' ? 'Eintrag entfernen' : 'Remove entry'}
-                      aria-label={lang === 'de' ? 'Eintrag entfernen' : 'Remove entry'}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
+                  <div className="text-sm font-medium text-white">{entry.title}</div>
+                  <div className="text-xs font-mono text-[#94a3b8] break-all">{entry.reference}</div>
+                  {entry.note && <p className="text-xs text-[#cbd5e1] leading-relaxed pt-0.5">{entry.note}</p>}
                 </div>
-              ))
-            )}
+
+                {!entry.id.startsWith('v20-') && (
+                  <button
+                    onClick={() => handleDeleteEntry(entry.id)}
+                    className="text-[#7e92b2] hover:text-[#ff6b6b] p-1.5 rounded transition-colors shrink-0"
+                    title="Eintrag entfernen"
+                    aria-label="Eintrag entfernen"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
           </div>
         </div>
       </section>
